@@ -35,17 +35,17 @@ func NewServer(svc *application.PortfolioService) *Server {
 	// Register tools
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "refresh_portfolio",
-		Description: "Trigger a portfolio data refresh: syncs latest market quotes and recalculates portfolio snapshots. MUST be called before querying holdings/overview if market data may be stale (e.g., at the start of a new session or after market close). Returns when the update is complete or after a timeout (max 60s). The operation is idempotent and safe to call multiple times.\n\nParameters: none.",
+		Description: "Request a Wealthfolio update and wait up to 90 seconds for a market sync and portfolio update sequence on the shared SSE stream. The observation cannot identify this request. Verify effective valuation dates and data quality before reporting.",
 	}, newRefreshPortfolioHandler(svc))
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_daily_gain_loss",
-		Description: "Get yesterday's (most recent trading day) portfolio gain/loss summary across all active accounts. Returns total daily P&L as dual-currency (local + base) amounts, base currency, and per-account breakdown including day gain/loss amount, percentage, and FX rate to base. Values are converted to base currency before summing; use totalDayGainLoss.base for portfolio-level totals.\n\nParameters: none.",
+		Description: "Report performance for the last completed Wealthfolio calendar day and its stored closing account valuations. Includes active non-archived securities, cryptocurrency and cash accounts. Use totalDayGainLoss.base for base-currency period gain and performance.returnMethod for the return method. The calendar cutoff can include weekends and holidays. A live holdings snapshot uses a different valuation and change basis.",
 	}, newDailyGainLossHandler(svc))
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_portfolio_overview",
-		Description: "Get a high-level portfolio snapshot: total market value, total cost basis, total unrealized gain/loss (amount and percentage), day change, week change (7-day gain and return %), month change (30-day gain and return %), number of holdings, and base currency. All monetary amounts are dual-currency objects with local and base values; use .base.amount for portfolio-level totals in the user's base currency. Only active accounts are included.\n\nParameters: none.",
+		Description: "Show the latest holdings market value, cost basis, unrealized gain and quote-based day change for active non-archived investment and cash accounts. Use .base for totals. asOfDate is present when all holdings report one reference date. Week and month are separate 7- and 30-calendar-day Wealthfolio performance windows ending on the last completed day in the configured timezone. Each includes currency, effective dates, method and availability.",
 	}, newPortfolioOverviewHandler(svc))
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -60,7 +60,7 @@ func NewServer(svc *application.PortfolioService) *Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_performance_summary",
-		Description: "Get detailed portfolio performance analytics for a date range. Returns: period gain (with currency), period return %, annualized return %, cumulative/annualized TWR and Modified Dietz (when available), volatility, max drawdown, return method used, and any warnings. Defaults to 1-year lookback if no dates specified. Use for periodic (weekly/monthly) portfolio health reports.\n\nParameters:\n- startDate (string, optional): Start date in YYYY-MM-DD format. Defaults to 1 year ago if omitted.\n- endDate (string, optional): End date in YYYY-MM-DD format. Defaults to today if omitted.",
+		Description: "Report Wealthfolio period gain, return method, percent units, currency, requested and effective calendar dates, and data quality for active non-archived investment and cash accounts. Returns may include time-weighted, money-weighted or value-based measures. Dates use the Wealthfolio valuation timezone. Omit dates for the year ending on the last completed day. When specifying dates, use YYYY-MM-DD.",
 	}, newPerformanceSummaryHandler(svc))
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -75,7 +75,7 @@ func NewServer(svc *application.PortfolioService) *Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_quote_history",
-		Description: "Get historical price data for one or more holdings over a specified time range. Useful for trend analysis, charting, technical analysis, and comparing price movements across multiple securities. Each result includes: symbol, currency (the denomination of the price, e.g. USD/HKD/EUR), and an array of quote records (date, close price, adjusted close price). Returns results grouped by symbol. Prices are in the asset's native trading currency (see `currency` field).\n\nParameters:\n- symbols (string, optional): Comma-separated ticker symbols, e.g. \"AAPL,MSFT,BTC\". If omitted, returns history for all current holdings.\n- days (integer, optional): Number of days of history to retrieve (e.g. 7, 30, 90, 180, 365). If provided, takes precedence over startDate/endDate. Defaults to 30 if neither days nor date range is specified.\n- startDate (string, optional): Start date in YYYY-MM-DD format. Used only if `days` is not provided.\n- endDate (string, optional): End date in YYYY-MM-DD format. Defaults to today if omitted.\n\nExample call: {\"symbols\": \"AAPL,NVDA,BTC\", \"days\": 30}",
+		Description: "Get historical price data for one or more holdings over a specified time range. Useful for trend analysis, charting, technical analysis, and comparing price movements across multiple securities. Each result includes: symbol, currency (the denomination of the price, e.g. USD/HKD/EUR), and an array of quote records (date, close price, adjusted close price). Returns results grouped by symbol. Prices are in the asset's native trading currency (see `currency` field).\n\nParameters:\n- symbols (string, optional): Comma-separated ticker symbols, e.g. \"AAPL,MSFT,BTC\". If omitted, returns history for all current holdings.\n- days (integer, optional): Number of days of history to retrieve (e.g. 7, 30, 90, 180, 365). If provided, takes precedence over startDate/endDate. Defaults to 30 if neither days nor date range is specified.\n- startDate (string, optional): Start date in YYYY-MM-DD format. Used only if `days` is not provided.\n- endDate (string, optional): End date in YYYY-MM-DD format. Defaults to the last completed Wealthfolio calendar day.\n\nExample call: {\"symbols\": \"AAPL,NVDA,BTC\", \"days\": 30}",
 	}, newQuoteHistoryHandler(svc))
 
 	return &Server{mcpServer: server}
@@ -86,8 +86,7 @@ func (s *Server) MCPServer() *mcp.Server {
 	return s.mcpServer
 }
 
-// StartHTTP starts the MCP server over Streamable HTTP transport.
-func (s *Server) StartHTTP(cfg ServerConfig) error {
+func (s *Server) httpHandler(authToken string) http.Handler {
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return s.mcpServer
 	}, &mcp.StreamableHTTPOptions{
@@ -96,20 +95,24 @@ func (s *Server) StartHTTP(cfg ServerConfig) error {
 
 	// Wrap with auth middleware if token is configured
 	var httpHandler http.Handler = handler
-	if cfg.AuthToken != "" {
+	if authToken != "" {
 		log.Println("MCP authentication enabled (Bearer token required)")
-		httpHandler = bearerAuthMiddleware(cfg.AuthToken, handler)
+		httpHandler = bearerAuthMiddleware(authToken, handler)
 	} else {
 		log.Println("WARNING: MCP_AUTH_TOKEN not set, running without authentication")
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", httpHandler)
+	return mux
+}
 
+// StartHTTP starts the MCP server over Streamable HTTP transport.
+func (s *Server) StartHTTP(cfg ServerConfig) error {
 	log.Printf("Starting MCP server (Streamable HTTP) on %s/mcp", cfg.Addr)
 	httpServer := &http.Server{
 		Addr:    cfg.Addr,
-		Handler: mux,
+		Handler: s.httpHandler(cfg.AuthToken),
 	}
 	return httpServer.ListenAndServe()
 }
@@ -142,7 +145,8 @@ type emptyInput struct{}
 
 func newRefreshPortfolioHandler(svc *application.PortfolioService) func(ctx context.Context, req *mcp.CallToolRequest, input emptyInput) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, req *mcp.CallToolRequest, input emptyInput) (*mcp.CallToolResult, any, error) {
-		if err := svc.RefreshPortfolio(ctx); err != nil {
+		result, err := svc.RefreshPortfolio(ctx)
+		if err != nil {
 			log.Printf("ERROR refresh_portfolio: %v", err)
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("failed to refresh portfolio: %v", err)}},
@@ -150,9 +154,7 @@ func newRefreshPortfolioHandler(svc *application.PortfolioService) func(ctx cont
 			}, nil, nil
 		}
 
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: "Portfolio refreshed successfully. Market quotes synced and snapshots recalculated. You can now query holdings and overview for up-to-date data."}},
-		}, nil, nil
+		return reportResult(result)
 	}
 }
 
@@ -167,10 +169,7 @@ func newDailyGainLossHandler(svc *application.PortfolioService) func(ctx context
 			}, nil, nil
 		}
 
-		data, _ := json.MarshalIndent(summary, "", "  ")
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: string(data)}},
-		}, nil, nil
+		return reportResult(summary)
 	}
 }
 
@@ -185,10 +184,7 @@ func newPortfolioOverviewHandler(svc *application.PortfolioService) func(ctx con
 			}, nil, nil
 		}
 
-		data, _ := json.MarshalIndent(overview, "", "  ")
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: string(data)}},
-		}, nil, nil
+		return reportResult(overview)
 	}
 }
 
@@ -258,7 +254,7 @@ type quoteHistoryInput struct {
 	Symbols   string `json:"symbols,omitempty" jsonschema:"Comma-separated ticker symbols, e.g. AAPL,MSFT,BTC. If omitted, returns history for all current holdings."`
 	Days      string `json:"days,omitempty" jsonschema:"Number of days of history (e.g. 7, 30, 90, 365). Takes precedence over startDate/endDate. Defaults to 30 if nothing specified."`
 	StartDate string `json:"startDate,omitempty" jsonschema:"Start date in YYYY-MM-DD format. Used only if days is not provided."`
-	EndDate   string `json:"endDate,omitempty" jsonschema:"End date in YYYY-MM-DD format. Defaults to today if omitted."`
+	EndDate   string `json:"endDate,omitempty" jsonschema:"End date in YYYY-MM-DD format. Defaults to the last completed Wealthfolio calendar day."`
 }
 
 func newQuoteHistoryHandler(svc *application.PortfolioService) func(ctx context.Context, req *mcp.CallToolRequest, input quoteHistoryInput) (*mcp.CallToolResult, any, error) {
@@ -295,8 +291,8 @@ func newQuoteHistoryHandler(svc *application.PortfolioService) func(ctx context.
 }
 
 type performanceSummaryInput struct {
-	StartDate string `json:"startDate,omitempty" jsonschema:"Start date in YYYY-MM-DD format. Defaults to 1 year ago if omitted."`
-	EndDate   string `json:"endDate,omitempty" jsonschema:"End date in YYYY-MM-DD format. Defaults to today if omitted."`
+	StartDate string `json:"startDate,omitempty" jsonschema:"Start date in YYYY-MM-DD format. Defaults to one calendar year before endDate."`
+	EndDate   string `json:"endDate,omitempty" jsonschema:"End date in YYYY-MM-DD format. Defaults to the last completed Wealthfolio calendar day."`
 }
 
 func newPerformanceSummaryHandler(svc *application.PortfolioService) func(ctx context.Context, req *mcp.CallToolRequest, input performanceSummaryInput) (*mcp.CallToolResult, any, error) {
@@ -310,11 +306,18 @@ func newPerformanceSummaryHandler(svc *application.PortfolioService) func(ctx co
 			}, nil, nil
 		}
 
-		data, _ := json.MarshalIndent(result, "", "  ")
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: string(data)}},
-		}, nil, nil
+		return reportResult(result)
 	}
+}
+
+func reportResult(value any) (*mcp.CallToolResult, any, error) {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode portfolio report: %w", err)
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(data)}},
+	}, nil, nil
 }
 
 func newAccountsHandler(svc *application.PortfolioService) func(ctx context.Context, req *mcp.CallToolRequest, input emptyInput) (*mcp.CallToolResult, any, error) {

@@ -69,9 +69,10 @@ The project follows **Domain-Driven Design (DDD)** with a clean layered structur
 
 | Tool | Description |
 |------|-------------|
-| `refresh_portfolio` | Trigger market quote sync + portfolio recalculation; must call before querying stale data |
-| `get_daily_gain_loss` | Yesterday's P&L: total amount, %, total value, per-account breakdown |
-| `get_portfolio_overview` | Portfolio snapshot: total market value, cost basis, gain/loss, day/week/month change |
+| `refresh_portfolio` | Request a refresh and wait for the Wealthfolio SSE lifecycle |
+| `get_daily_gain_loss` | Last completed calendar day’s performance and stored close valuations |
+| `get_portfolio_overview` | Latest holdings market value, cost basis, unrealized gain and quote change, plus dated 7- and 30-day performance |
+| `get_performance_summary` | Performance over an explicit date range, including gain, return method, risk and data quality |
 | `get_asset_allocation` | Allocation by asset class with market value, gain/loss, weight |
 | `get_holdings_detail` | Full per-holding details across all accounts (with 7-day/30-day price change %) |
 | `get_recent_activities` | Recent transactions (buy/sell/dividend/deposit/withdrawal) sorted by date desc, with optional `limit` param |
@@ -81,6 +82,20 @@ The project follows **Domain-Driven Design (DDD)** with a clean layered structur
 **Holdings Detail** includes: `accountName`, `symbol`, `name`, `assetClass`, `currency`, `quantity`, `price`, `marketValue`, `costBasis`, `dayChange`, `dayChangePct`, `weekChangePct`, `monthChangePct`, `totalGain`, `totalGainPct`, `weight`, `asOfDate`.
 
 **Activity** includes: `id`, `accountName`, `date`, `activityType`, `symbol`, `symbolName`, `quantity`, `unitPrice`, `amount`, `fee`, `currency`.
+
+### Valuation and performance contract
+
+These three reports use the same account selection. Accounts must be active and non-archived and of type `SECURITIES`, `CRYPTOCURRENCY`, or `CASH`. The responses include the scope, account count, base currency and Wealthfolio valuation timezone. Holdings are requested per account so accounts are filtered before positions can be merged. Genuine cash and negative cash balances are included. The server uses Wealthfolio’s base amounts and never converts missing FX at parity. A `local` aggregate uses base currency whenever native currencies differ.
+
+- **Daily.** `totalValue` sums Wealthfolio’s stored account valuations on `asOfDate`. The default date is the last completed calendar day in Wealthfolio’s configured timezone, including weekends and holidays. Performance covers the previous close through that day’s close. `totalDayGainLoss` and `totalDayGainLossPct` come from the explicit portfolio performance scope. Account gains in base currency are reported as `dayGainLossBase`. `dayGainLossAmount` is populated when the account and reporting currencies match. Use `totalValueBase` for each account’s recorded base value. The close-date FX rate describes the valuation, and converting a period gain at that rate can lose FX effects. The legacy `dayReturnPercentModDietz` field is null because these releases do not expose that measure.
+- **Overview.** `totalMarketValue` sums current holdings market values as returned by Wealthfolio, including cash. `totalDayChange` is the sum of holdings quote changes. Its percent divides the sum by the sum of the holdings’ previous-close values when available and positive. The holdings values and their quote changes have different timing and calculation methods from the daily account valuation and performance, respectively. A single holding reference date gives `asOfStatus: "dateOnly"`. Mixed or missing dates give a null `asOfDate` with the corresponding status. A reference date alone cannot establish quote freshness.
+- **Dated returns.** Overview week and month request 7 and 30 calendar days ending on the last completed day. Performance summary defaults to one calendar year ending on the last completed day. Explicit dates must precede or equal that cutoff, with the start before the end. The requested start is the opening valuation boundary and the end is the closing boundary. The response also reports Wealthfolio’s effective boundaries, which may be shorter if history is missing. Gains use the reported scope currency and gain basis. Return ratios are formatted in percent units, so upstream `0.0125` appears as `"1.2500"`. The displayed return selects available time-weighted return, then money-weighted return (period IRR), then the version’s value-based measure. Any annualized headline uses the same method. The summary exposes separate `returnViews` and upstream quality.
+- **Availability.** Missing required valuation amounts, invalid numeric data, incompatible currencies, or failed requests yield tool errors. Upstream optional metrics can be null with availability or warnings. A supplied zero remains zero. The daily tool rejects a performance window with mismatched effective dates when it contains a gain or return. Treat partial-quality results accordingly.
+- **Refresh.** `status: "accepted"` confirms Wealthfolio accepted the request with HTTP 202. The MCP opens the SSE stream before the POST and waits up to 90 seconds for market start, market result, portfolio start, and portfolio completion. The response reports `observation` as `completionObserved`, `failureObserved`, `timedOut`, `streamInterrupted`, or `invalidEvent`. An observed failure includes upstream asset sync failures or portfolio errors even if a completion event follows. The MCP allows one refresh observation per server process. The shared stream carries no request ID, so `completionStatus` is always `unconfirmed`. After an observed completion, check the daily tool’s exact closing date, effective performance window and quality, plus the overview’s valuation reference date. Reliable request-level completion would require a job ID in the POST response and matching lifecycle events from Wealthfolio.
+
+For example, a portfolio with a CAD 128 closing account valuation and CAD 3.25 period gain can also have CAD 145 in the latest holdings view and CAD 5 of holdings quote change. A cash-only contribution of CAD 75 can raise a closing account valuation from CAD 100 to CAD 175 with CAD 0 period gain and a 0% return.
+
+The source contracts checked were Wealthfolio [3.8.0](https://github.com/wealthfolio/wealthfolio/tree/8f6f9898d30e84d7215e01d3d06cd65e02c9ab1b), [3.13.1](https://github.com/wealthfolio/wealthfolio/tree/e9410048b7291e4c308cf2cceeb66e6570a90f75), and [3.14.1](https://github.com/wealthfolio/wealthfolio/tree/60ce4477a90067bbe70ace3e4b3af031a171a3b8). These correspond to public tags of the [patched container](https://github.com/orangeboyChen/wealthfolio/pkgs/container/wealthfolio). The fork’s build uses upstream release sources with Connect and database compatibility patches. The integration reads the older direct return ratios and the 3.14 named return views. Selected API annotations appear in the upstream OpenAPI document. The route handlers and serialized core types define the reporting payloads used here.
 
 ## Wealthfolio API Endpoints Used
 
@@ -92,11 +107,11 @@ This server consumes the following Wealthfolio REST API endpoints:
 | POST | `/api/v1/auth/login` | Login and obtain session token |
 | GET | `/api/v1/accounts?includeArchived=false` | List active accounts |
 | POST | `/api/v1/holdings/query` | Query holdings (all or by account) |
-| POST | `/api/v1/performance/accounts/simple` | Get daily performance per account |
-| POST | `/api/v1/performance/history` | Get period performance metrics |
+| GET | `/api/v1/settings` | Read base currency and valuation timezone |
+| GET | `/api/v1/valuations/history` | Read the stored account valuation for a specific calendar date |
+| POST | `/api/v1/performance/summary` | Measure performance for a date range and explicit account scope |
 | GET | `/api/v1/market-data/quotes/history?symbol=` | Get historical price quotes |
 | POST | `/api/v1/portfolio/update` | Trigger portfolio refresh (async) |
-| GET | `/api/v1/events/stream` | SSE stream for async task completion events |
 | POST | `/api/v1/activities/search` | Search activities with pagination & filters |
 
 ## Agent Prompt

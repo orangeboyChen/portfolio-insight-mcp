@@ -15,56 +15,68 @@ import (
 // PortfolioService provides application-level use cases for portfolio data retrieval.
 type PortfolioService struct {
 	repo portfolio.Repository
+	now  func() time.Time
 }
 
 // NewPortfolioService creates a new PortfolioService.
 func NewPortfolioService(repo portfolio.Repository) *PortfolioService {
-	return &PortfolioService{repo: repo}
+	return &PortfolioService{repo: repo, now: time.Now}
 }
 
-// RefreshPortfolio triggers market quote sync and portfolio recalculation.
-// Should be called before reading data to ensure dayChange reflects current prices.
-func (s *PortfolioService) RefreshPortfolio(ctx context.Context) error {
+// RefreshPortfolio requests a Wealthfolio update and observes the shared event stream.
+func (s *PortfolioService) RefreshPortfolio(ctx context.Context) (portfolio.RefreshResult, error) {
 	return s.repo.RefreshPortfolio(ctx)
 }
 
-// activeAccountSet returns the set of active account IDs and the account list.
-func (s *PortfolioService) activeAccountSet(ctx context.Context) (map[string]struct{}, []portfolio.Account, error) {
-	accounts, err := s.repo.GetAccounts(ctx)
-	if err != nil {
-		return nil, nil, err
+// activeHoldings loads single-account positions to keep mixed source rows out of totals.
+func (s *PortfolioService) activeHoldings(ctx context.Context, accounts []portfolio.Account) ([]portfolio.Holding, error) {
+	holdings := make([]portfolio.Holding, 0)
+	for _, account := range accounts {
+		positions, err := s.repo.GetHoldingsByAccount(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[string]bool, len(positions))
+		for _, position := range positions {
+			if position.AccountID != account.ID || len(position.SourceAccountIDs) != 0 {
+				return nil, fmt.Errorf("single-account holdings returned an out-of-scope position")
+			}
+			if position.ID == "" || seen[position.ID] {
+				return nil, fmt.Errorf("single-account holdings returned a missing or duplicate position ID")
+			}
+			seen[position.ID] = true
+		}
+		holdings = append(holdings, positions...)
 	}
-	set := make(map[string]struct{}, len(accounts))
-	for _, a := range accounts {
-		set[a.ID] = struct{}{}
-	}
-	return set, accounts, nil
+	return holdings, nil
 }
 
-// activeHoldings returns holdings filtered to only those belonging to active accounts.
-// Aggregated holdings (from portfolio-wide queries) have an empty AccountID and list
-// real accounts in SourceAccountIDs; we keep them if any source account is active.
-func (s *PortfolioService) activeHoldings(ctx context.Context, activeIDs map[string]struct{}) ([]portfolio.Holding, error) {
-	holdings, err := s.repo.GetAllHoldings(ctx)
+// groupedHoldings keeps the upstream allocation weights and grouped position shape.
+func (s *PortfolioService) groupedHoldings(ctx context.Context, accounts []portfolio.Account) ([]portfolio.Holding, error) {
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(accounts))
+	allowed := make(map[string]bool, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, account.ID)
+		allowed[account.ID] = true
+	}
+	holdings, err := s.repo.GetScopedHoldings(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	filtered := holdings[:0]
 	for _, h := range holdings {
-		if _, ok := activeIDs[h.AccountID]; ok {
-			filtered = append(filtered, h)
-			continue
+		if len(h.SourceAccountIDs) == 0 && !allowed[h.AccountID] {
+			return nil, fmt.Errorf("scoped holding has an out-of-scope account")
 		}
-		if len(h.SourceAccountIDs) > 0 {
-			for _, sid := range h.SourceAccountIDs {
-				if _, ok := activeIDs[sid]; ok {
-					filtered = append(filtered, h)
-					break
-				}
+		for _, accountID := range h.SourceAccountIDs {
+			if !allowed[accountID] {
+				return nil, fmt.Errorf("scoped holding has an out-of-scope source account")
 			}
 		}
 	}
-	return filtered, nil
+	return holdings, nil
 }
 
 func makeDualMoney(localAmount, baseAmount float64, localCurrency, baseCurrency string) portfolio.DualMoney {
@@ -72,97 +84,6 @@ func makeDualMoney(localAmount, baseAmount float64, localCurrency, baseCurrency 
 		Local: portfolio.Money{Amount: json.Number(fmt.Sprintf("%.2f", localAmount)), Currency: localCurrency},
 		Base:  portfolio.Money{Amount: json.Number(fmt.Sprintf("%.2f", baseAmount)), Currency: baseCurrency},
 	}
-}
-
-// GetDailyGainLoss returns the total portfolio daily gain/loss across all accounts.
-// Values are converted to base currency via fxRateToBase before summing.
-func (s *PortfolioService) GetDailyGainLoss(ctx context.Context) (*portfolio.PortfolioSummary, error) {
-	accounts, err := s.repo.GetAccounts(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get accounts: %w", err)
-	}
-
-	if len(accounts) == 0 {
-		empty := makeDualMoney(0, 0, "USD", "USD")
-		return &portfolio.PortfolioSummary{
-			TotalDayGainLoss: empty,
-			TotalValue:       empty,
-			BaseCurrency:     "USD",
-			Accounts:         nil,
-		}, nil
-	}
-
-	accountIDs := make([]string, 0, len(accounts))
-	accountMap := make(map[string]string)
-	for _, a := range accounts {
-		accountIDs = append(accountIDs, a.ID)
-		accountMap[a.ID] = a.Name
-	}
-
-	performances, err := s.repo.GetAccountPerformance(ctx, accountIDs)
-	if err != nil {
-		return nil, fmt.Errorf("get account performance: %w", err)
-	}
-
-	var totalDayGainBase float64
-	var totalValueBase float64
-	var totalDayGainLocal float64
-	var totalValueLocal float64
-	var baseCurrency string
-	localCurrencies := make(map[string]struct{})
-	for i, p := range performances {
-		performances[i].AccountName = accountMap[p.AccountID]
-		if baseCurrency == "" {
-			baseCurrency = p.BaseCurrency
-		}
-		if p.AccountCurrency != "" {
-			localCurrencies[p.AccountCurrency] = struct{}{}
-		}
-
-		fxRate, _ := strconv.ParseFloat(p.FxRateToBase.String(), 64)
-		if fxRate == 0 {
-			fxRate = 1
-		}
-
-		dayGain, _ := strconv.ParseFloat(p.DayGainLossAmount.String(), 64)
-		tv, _ := strconv.ParseFloat(p.TotalValue.String(), 64)
-
-		totalDayGainLocal += dayGain
-		totalValueLocal += tv
-		totalDayGainBase += dayGain * fxRate
-		totalValueBase += tv * fxRate
-	}
-
-	if baseCurrency == "" {
-		baseCurrency = "USD"
-	}
-
-	var totalDayGainPct float64
-	prevValue := totalValueBase - totalDayGainBase
-	if prevValue > 0 {
-		totalDayGainPct = (totalDayGainBase / prevValue) * 100
-	}
-
-	// When all accounts share one currency, the local sum is meaningful;
-	// otherwise fall back to base values (cross-currency local sum is nonsensical).
-	localCurrency := baseCurrency
-	localDayGain := totalDayGainBase
-	localValue := totalValueBase
-	if len(localCurrencies) == 1 {
-		for c := range localCurrencies {
-			localCurrency = c
-		}
-		localDayGain = totalDayGainLocal
-		localValue = totalValueLocal
-	}
-
-	return &portfolio.PortfolioSummary{
-		TotalDayGainLoss:    makeDualMoney(localDayGain, totalDayGainBase, localCurrency, baseCurrency),
-		TotalDayGainLossPct: fmt.Sprintf("%.4f", totalDayGainPct),
-		TotalValue:          makeDualMoney(localValue, totalValueBase, localCurrency, baseCurrency),
-		BaseCurrency:        baseCurrency,
-		Accounts:            performances,
-	}, nil
 }
 
 // GetRecentActivities returns recent transaction activities (trades, dividends, etc.).
@@ -181,141 +102,6 @@ func (s *PortfolioService) GetRecentActivities(ctx context.Context, limit int) (
 	}
 
 	return result, nil
-}
-
-// PeriodChange holds gain amount and percentage for a time period.
-type PeriodChange struct {
-	Gain    portfolio.Money `json:"gain"`
-	GainPct string          `json:"gainPct"`
-}
-
-// PortfolioOverview provides a high-level snapshot of the entire portfolio.
-type PortfolioOverview struct {
-	TotalMarketValue  portfolio.DualMoney `json:"totalMarketValue"`
-	TotalCostBasis    portfolio.DualMoney `json:"totalCostBasis"`
-	TotalGainLoss     portfolio.DualMoney `json:"totalGainLoss"`
-	TotalGainLossPct  string              `json:"totalGainLossPct"`
-	TotalDayChange    portfolio.DualMoney `json:"totalDayChange"`
-	TotalDayChangePct string              `json:"totalDayChangePct"`
-	WeekChange        *PeriodChange       `json:"weekChange,omitempty"`
-	MonthChange       *PeriodChange       `json:"monthChange,omitempty"`
-	HoldingsCount     int                 `json:"holdingsCount"`
-	BaseCurrency      string              `json:"baseCurrency"`
-}
-
-// GetPortfolioOverview returns a high-level portfolio snapshot: total market value,
-// cost basis, unrealized gain/loss (amount and %), day/week/month change.
-func (s *PortfolioService) GetPortfolioOverview(ctx context.Context) (*PortfolioOverview, error) {
-	activeIDs, accounts, err := s.activeAccountSet(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get accounts: %w", err)
-	}
-
-	accountIDs := make([]string, 0, len(accounts))
-	for _, a := range accounts {
-		accountIDs = append(accountIDs, a.ID)
-	}
-
-	holdings, err := s.activeHoldings(ctx, activeIDs)
-	if err != nil {
-		return nil, fmt.Errorf("get all holdings: %w", err)
-	}
-
-	var totalMVBase, totalCBBase, totalDCBase float64
-	var totalMVLocal, totalCBLocal, totalDCLocal float64
-	var baseCurrency string
-	localCurrencies := make(map[string]struct{})
-
-	for _, h := range holdings {
-		if baseCurrency == "" {
-			baseCurrency = h.BaseCurrency
-		}
-		if h.LocalCurrency != "" {
-			localCurrencies[h.LocalCurrency] = struct{}{}
-		}
-		mvBase, _ := strconv.ParseFloat(h.MarketValue.Base.String(), 64)
-		cbBase, _ := strconv.ParseFloat(h.CostBasis.Base.String(), 64)
-		dcBase, _ := strconv.ParseFloat(h.DayChange.Base.String(), 64)
-		mvLocal, _ := strconv.ParseFloat(h.MarketValue.Local.String(), 64)
-		cbLocal, _ := strconv.ParseFloat(h.CostBasis.Local.String(), 64)
-		dcLocal, _ := strconv.ParseFloat(h.DayChange.Local.String(), 64)
-		totalMVBase += mvBase
-		totalCBBase += cbBase
-		totalDCBase += dcBase
-		totalMVLocal += mvLocal
-		totalCBLocal += cbLocal
-		totalDCLocal += dcLocal
-	}
-
-	if baseCurrency == "" {
-		baseCurrency = "USD"
-	}
-
-	// When all holdings share one local currency, the local sum is meaningful;
-	// otherwise fall back to base values (cross-currency local sum is nonsensical).
-	localCurrency := baseCurrency
-	mvLocal, cbLocal, dcLocal := totalMVBase, totalCBBase, totalDCBase
-	if len(localCurrencies) == 1 {
-		for c := range localCurrencies {
-			localCurrency = c
-		}
-		mvLocal = totalMVLocal
-		cbLocal = totalCBLocal
-		dcLocal = totalDCLocal
-	}
-
-	totalGLBase := totalMVBase - totalCBBase
-	glLocal := mvLocal - cbLocal
-	var totalGainLossPct float64
-	if totalCBBase > 0 {
-		totalGainLossPct = (totalGLBase / totalCBBase) * 100
-	}
-
-	var totalDayChangePct float64
-	prevValue := totalMVBase - totalDCBase
-	if prevValue > 0 {
-		totalDayChangePct = (totalDCBase / prevValue) * 100
-	}
-
-	overview := &PortfolioOverview{
-		TotalMarketValue:  makeDualMoney(mvLocal, totalMVBase, localCurrency, baseCurrency),
-		TotalCostBasis:    makeDualMoney(cbLocal, totalCBBase, localCurrency, baseCurrency),
-		TotalGainLoss:     makeDualMoney(glLocal, totalGLBase, localCurrency, baseCurrency),
-		TotalGainLossPct:  fmt.Sprintf("%.4f", totalGainLossPct),
-		TotalDayChange:    makeDualMoney(dcLocal, totalDCBase, localCurrency, baseCurrency),
-		TotalDayChangePct: fmt.Sprintf("%.4f", totalDayChangePct),
-		HoldingsCount:     len(holdings),
-		BaseCurrency:      baseCurrency,
-	}
-
-	now := time.Now()
-	endDate := now.Format("2006-01-02")
-
-	weekStart := now.AddDate(0, 0, -7).Format("2006-01-02")
-	if weekPerf, err := s.repo.GetPerformanceHistory(ctx, "account", "all", weekStart, endDate, accountIDs); err == nil && weekPerf != nil {
-		perfCcy := weekPerf.Currency
-		if perfCcy == "" {
-			perfCcy = baseCurrency
-		}
-		overview.WeekChange = &PeriodChange{
-			Gain:    portfolio.Money{Amount: weekPerf.PeriodGain, Currency: perfCcy},
-			GainPct: weekPerf.PeriodReturn.String(),
-		}
-	}
-
-	monthStart := now.AddDate(0, 0, -30).Format("2006-01-02")
-	if monthPerf, err := s.repo.GetPerformanceHistory(ctx, "account", "all", monthStart, endDate, accountIDs); err == nil && monthPerf != nil {
-		perfCcy := monthPerf.Currency
-		if perfCcy == "" {
-			perfCcy = baseCurrency
-		}
-		overview.MonthChange = &PeriodChange{
-			Gain:    portfolio.Money{Amount: monthPerf.PeriodGain, Currency: perfCcy},
-			GainPct: monthPerf.PeriodReturn.String(),
-		}
-	}
-
-	return overview, nil
 }
 
 // AssetAllocationItem represents one asset class in the allocation breakdown.
@@ -338,12 +124,12 @@ type AssetAllocationResult struct {
 
 // GetAssetAllocation returns portfolio allocation grouped by asset class.
 func (s *PortfolioService) GetAssetAllocation(ctx context.Context) (*AssetAllocationResult, error) {
-	activeIDs, _, err := s.activeAccountSet(ctx)
+	accounts, err := s.repo.GetAccounts(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get accounts: %w", err)
 	}
 
-	holdings, err := s.activeHoldings(ctx, activeIDs)
+	holdings, err := s.groupedHoldings(ctx, accounts)
 	if err != nil {
 		return nil, fmt.Errorf("get all holdings: %w", err)
 	}
@@ -460,7 +246,7 @@ type symbolPriceChange struct {
 // including 7-day and 30-day price change percentage per symbol.
 // Price changes are computed from historical quotes: (currentPrice - pastPrice) / pastPrice * 100.
 func (s *PortfolioService) GetHoldingsDetail(ctx context.Context) ([]portfolio.HoldingDetail, error) {
-	activeIDs, accounts, err := s.activeAccountSet(ctx)
+	accounts, err := s.repo.GetAccounts(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get accounts: %w", err)
 	}
@@ -470,27 +256,26 @@ func (s *PortfolioService) GetHoldingsDetail(ctx context.Context) ([]portfolio.H
 		accountMap[a.ID] = a.Name
 	}
 
-	holdings, err := s.activeHoldings(ctx, activeIDs)
+	holdings, err := s.groupedHoldings(ctx, accounts)
 	if err != nil {
 		return nil, fmt.Errorf("get all holdings: %w", err)
 	}
 
 	type holdingInfo struct {
-		assetID   string // instrument.id (UUID) for quote API
-		holdingID string // holding.id for mapping back results
-		price     float64
+		assetID string // instrument.id (UUID) for quote API
+		price   float64
 	}
 	uniqueAssets := make(map[string]*holdingInfo) // keyed by instrument.id
-	holdingToAsset := make(map[string]string)     // holding.id -> instrument.id
-	for _, h := range holdings {
+	holdingAssets := make([]string, len(holdings))
+	for i, h := range holdings {
 		aid := h.Instrument.ID
 		if aid == "" {
 			aid = h.ID // fallback
 		}
-		holdingToAsset[h.ID] = aid
+		holdingAssets[i] = aid
 		if _, exists := uniqueAssets[aid]; !exists {
 			price, _ := strconv.ParseFloat(h.Price.String(), 64)
-			uniqueAssets[aid] = &holdingInfo{assetID: aid, holdingID: h.ID, price: price}
+			uniqueAssets[aid] = &holdingInfo{assetID: aid, price: price}
 		}
 	}
 
@@ -556,20 +341,18 @@ func (s *PortfolioService) GetHoldingsDetail(ctx context.Context) ([]portfolio.H
 	wg.Wait()
 
 	details := make([]portfolio.HoldingDetail, 0, len(holdings))
-	for _, h := range holdings {
-		acctName := accountMap[h.AccountID]
-		if acctName == "" && len(h.SourceAccountIDs) > 0 {
+	for i, h := range holdings {
+		accountName := accountMap[h.AccountID]
+		if accountName == "" && len(h.SourceAccountIDs) > 0 {
 			names := make([]string, 0, len(h.SourceAccountIDs))
 			for _, id := range h.SourceAccountIDs {
-				if n := accountMap[id]; n != "" {
-					names = append(names, n)
-				}
+				names = append(names, accountMap[id])
 			}
-			acctName = strings.Join(names, ", ")
+			accountName = strings.Join(names, ", ")
 		}
 
 		d := portfolio.HoldingDetail{
-			AccountName:   acctName,
+			AccountName:   accountName,
 			Symbol:        h.Instrument.Symbol,
 			Name:          h.Instrument.Name,
 			AssetClass:    h.Instrument.AssetClass,
@@ -598,7 +381,7 @@ func (s *PortfolioService) GetHoldingsDetail(ctx context.Context) ([]portfolio.H
 			Weight:       h.Weight.String(),
 			AsOfDate:     h.AsOfDate,
 		}
-		aid := holdingToAsset[h.ID]
+		aid := holdingAssets[i]
 		if sc, ok := changeMap[aid]; ok {
 			d.WeekChangePct = sc.weekChangePct
 			d.MonthChangePct = sc.monthChangePct
@@ -776,72 +559,4 @@ func (s *PortfolioService) GetAccounts(ctx context.Context) (*AccountListResult,
 		})
 	}
 	return &AccountListResult{Accounts: infos}, nil
-}
-
-// PerformanceSummaryResult is the MCP-facing DTO for portfolio performance analytics.
-type PerformanceSummaryResult struct {
-	Currency                string          `json:"currency"`
-	StartDate               string          `json:"startDate"`
-	EndDate                 string          `json:"endDate"`
-	PeriodGain              portfolio.Money `json:"periodGain"`
-	PeriodReturn            string          `json:"periodReturn,omitempty"`
-	AnnualizedReturn        string          `json:"annualizedReturn"`
-	CumulativeTWR           string          `json:"cumulativeTwr,omitempty"`
-	AnnualizedTWR           string          `json:"annualizedTwr,omitempty"`
-	CumulativeModifiedDietz string          `json:"cumulativeModifiedDietz,omitempty"`
-	AnnualizedModifiedDietz string          `json:"annualizedModifiedDietz,omitempty"`
-	Volatility              string          `json:"volatility"`
-	MaxDrawdown             string          `json:"maxDrawdown"`
-	ReturnMethod            string          `json:"returnMethod"`
-	Warnings                []string        `json:"warnings"`
-}
-
-// GetPerformanceSummary returns detailed portfolio performance analytics
-// (annualized return, volatility, max drawdown, etc.) for the given date range.
-// Defaults to 1 year lookback if dates are empty.
-func (s *PortfolioService) GetPerformanceSummary(ctx context.Context, startDate, endDate string) (*PerformanceSummaryResult, error) {
-	now := time.Now()
-	if endDate == "" {
-		endDate = now.Format("2006-01-02")
-	}
-	if startDate == "" {
-		startDate = now.AddDate(-1, 0, 0).Format("2006-01-02")
-	}
-
-	accounts, err := s.repo.GetAccounts(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get accounts: %w", err)
-	}
-
-	accountIDs := make([]string, 0, len(accounts))
-	for _, a := range accounts {
-		accountIDs = append(accountIDs, a.ID)
-	}
-
-	summary, err := s.repo.GetPerformanceSummary(ctx, "account", "all", startDate, endDate, accountIDs)
-	if err != nil {
-		return nil, fmt.Errorf("get performance summary: %w", err)
-	}
-
-	ccy := summary.Currency
-	if ccy == "" {
-		ccy = "USD"
-	}
-
-	return &PerformanceSummaryResult{
-		Currency:                ccy,
-		StartDate:               startDate,
-		EndDate:                 endDate,
-		PeriodGain:              portfolio.Money{Amount: summary.PeriodGain, Currency: ccy},
-		PeriodReturn:            summary.PeriodReturn.String(),
-		AnnualizedReturn:        summary.AnnualizedSimpleReturn.String(),
-		CumulativeTWR:           summary.CumulativeTWR.String(),
-		AnnualizedTWR:           summary.AnnualizedTWR.String(),
-		CumulativeModifiedDietz: summary.CumulativeModifiedDietz.String(),
-		AnnualizedModifiedDietz: summary.AnnualizedModifiedDietz.String(),
-		Volatility:              summary.Volatility.String(),
-		MaxDrawdown:             summary.MaxDrawdown.String(),
-		ReturnMethod:            summary.ReturnMethod,
-		Warnings:                summary.Warnings,
-	}, nil
 }

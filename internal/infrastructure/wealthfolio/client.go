@@ -1,14 +1,14 @@
 package wealthfolio
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orangeboyChen/portfolio-insight-mcp/internal/domain/portfolio"
@@ -19,7 +19,8 @@ type Client struct {
 	baseURL    string
 	password   string
 	httpClient *http.Client
-	token      string
+	token      atomic.Pointer[string]
+	refreshMu  sync.Mutex
 }
 
 // NewClient creates a new Wealthfolio API client.
@@ -73,7 +74,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 	// Extract token from cookies
 	for _, cookie := range loginResp.Cookies() {
 		if cookie.Name == "wf_session" {
-			c.token = cookie.Value
+			c.token.Store(&cookie.Value)
 			return nil
 		}
 	}
@@ -90,7 +91,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 
 // ensureAuth ensures we have a valid authentication token.
 func (c *Client) ensureAuth(ctx context.Context) error {
-	if c.token != "" {
+	if c.token.Load() != nil {
 		return nil
 	}
 	return c.authenticate(ctx)
@@ -105,8 +106,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if token := c.token.Load(); token != nil {
+		req.Header.Set("Authorization", "Bearer "+*token)
 	}
 
 	return c.httpClient.Do(req)
@@ -114,6 +115,10 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 
 // doAuthenticatedRequest performs a request with authentication, retrying once on 401.
 func (c *Client) doAuthenticatedRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	return c.request(ctx, method, path, body, 0)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body []byte, expectedStatus int) ([]byte, error) {
 	if err := c.ensureAuth(ctx); err != nil {
 		return nil, err
 	}
@@ -127,11 +132,11 @@ func (c *Client) doAuthenticatedRequest(ctx context.Context, method, path string
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func(body io.ReadCloser) { _ = body.Close() }(resp.Body)
 
 	// Retry on 401
 	if resp.StatusCode == http.StatusUnauthorized {
-		c.token = ""
+		c.token.Store(nil)
 		if err := c.authenticate(ctx); err != nil {
 			return nil, fmt.Errorf("re-authenticate: %w", err)
 		}
@@ -142,9 +147,12 @@ func (c *Client) doAuthenticatedRequest(ctx context.Context, method, path string
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = resp.Body.Close() }()
+		defer func(body io.ReadCloser) { _ = body.Close() }(resp.Body)
 	}
 
+	if expectedStatus != 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != expectedStatus {
+		return nil, fmt.Errorf("API request %s %s returned status %d, expected %d", method, path, resp.StatusCode, expectedStatus)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("API request %s %s failed (status %d): %s", method, path, resp.StatusCode, string(respBody))
@@ -153,25 +161,33 @@ func (c *Client) doAuthenticatedRequest(ctx context.Context, method, path string
 	return io.ReadAll(resp.Body)
 }
 
-// GetAccounts retrieves all active, non-archived investment accounts.
-// Wealthfolio has two independent flags: is_archived and is_active.
-// The API query excludes archived accounts; we additionally filter out
-// inactive (hidden) accounts client-side.
+// GetAccounts selects the active, non-archived account types shared by the
+// Wealthfolio holdings and performance scopes.
 func (c *Client) GetAccounts(ctx context.Context) ([]portfolio.Account, error) {
-	data, err := c.doAuthenticatedRequest(ctx, http.MethodGet, "/api/v1/accounts?includeArchived=false", nil)
+	accounts, err := readJSON[[]portfolio.Account](ctx, c, http.MethodGet, "/api/v1/accounts?includeArchived=false", nil)
 	if err != nil {
-		return nil, fmt.Errorf("get accounts: %w", err)
+		return nil, err
 	}
-
-	var accounts []portfolio.Account
-	if err := json.Unmarshal(data, &accounts); err != nil {
-		return nil, fmt.Errorf("decode accounts: %w", err)
+	if accounts == nil {
+		return nil, fmt.Errorf("accounts response is null")
 	}
 
 	filtered := accounts[:0]
-	for _, a := range accounts {
-		if a.IsActive {
-			filtered = append(filtered, a)
+	seen := make(map[string]bool, len(accounts))
+	for _, account := range accounts {
+		if account.IsActive == nil || account.IsArchived == nil {
+			return nil, fmt.Errorf("account is missing its active or archived status")
+		}
+		if !*account.IsActive || *account.IsArchived {
+			continue
+		}
+		switch account.AccountType {
+		case "SECURITIES", "CASH", "CRYPTOCURRENCY":
+			if account.ID == "" || seen[account.ID] || account.Currency == "" {
+				return nil, fmt.Errorf("eligible account has a missing or duplicate ID or missing currency")
+			}
+			seen[account.ID] = true
+			filtered = append(filtered, account)
 		}
 	}
 	return filtered, nil
@@ -196,45 +212,26 @@ func (c *Client) GetAllHoldings(ctx context.Context) ([]portfolio.Holding, error
 	return holdings, nil
 }
 
-// GetHoldingsByAccount retrieves holdings for a specific account.
-func (c *Client) GetHoldingsByAccount(ctx context.Context, accountID string) ([]portfolio.Holding, error) {
-	reqBody, _ := json.Marshal(map[string]interface{}{
-		"filter": map[string]interface{}{
-			"type":      "account",
-			"accountId": accountID,
-		},
-	})
-
-	data, err := c.doAuthenticatedRequest(ctx, http.MethodPost, "/api/v1/holdings/query", reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("get holdings for account %s: %w", accountID, err)
-	}
-
-	var holdings []portfolio.Holding
-	if err := json.Unmarshal(data, &holdings); err != nil {
-		return nil, fmt.Errorf("decode holdings: %w", err)
-	}
-
-	return holdings, nil
+// GetScopedHoldings retrieves positions grouped across an explicit account list.
+func (c *Client) GetScopedHoldings(ctx context.Context, accountIDs []string) ([]portfolio.Holding, error) {
+	return c.getHoldings(ctx, map[string]any{"type": "accounts", "accountIds": accountIDs})
 }
 
-// GetAccountPerformance retrieves daily performance summary for specified accounts.
-func (c *Client) GetAccountPerformance(ctx context.Context, accountIDs []string) ([]portfolio.AccountPerformance, error) {
-	reqBody, _ := json.Marshal(map[string]interface{}{
-		"accountIds": accountIDs,
-	})
+// GetHoldingsByAccount retrieves unmerged holdings for a specific account.
+func (c *Client) GetHoldingsByAccount(ctx context.Context, accountID string) ([]portfolio.Holding, error) {
+	return c.getHoldings(ctx, map[string]any{"type": "account", "accountId": accountID})
+}
 
-	data, err := c.doAuthenticatedRequest(ctx, http.MethodPost, "/api/v1/performance/accounts/simple", reqBody)
+func (c *Client) getHoldings(ctx context.Context, filter map[string]any) ([]portfolio.Holding, error) {
+	body := map[string]any{"filter": filter}
+	holdings, err := readJSON[[]portfolio.Holding](ctx, c, http.MethodPost, "/api/v1/holdings/query", body)
 	if err != nil {
-		return nil, fmt.Errorf("get account performance: %w", err)
+		return nil, err
 	}
-
-	var performances []portfolio.AccountPerformance
-	if err := json.Unmarshal(data, &performances); err != nil {
-		return nil, fmt.Errorf("decode performance: %w", err)
+	if holdings == nil {
+		return nil, fmt.Errorf("scoped holdings response is null")
 	}
-
-	return performances, nil
+	return holdings, nil
 }
 
 // GetQuoteHistory retrieves historical price quotes for a given symbol (asset ID).
@@ -251,109 +248,6 @@ func (c *Client) GetQuoteHistory(ctx context.Context, symbol string) ([]portfoli
 	}
 
 	return quotes, nil
-}
-
-// connectEventStream opens an SSE connection to the Wealthfolio event stream.
-// The caller is responsible for closing the response body.
-func (c *Client) connectEventStream(ctx context.Context) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/events/stream", nil)
-	if err != nil {
-		return nil, fmt.Errorf("create SSE request: %w", err)
-	}
-	req.Header.Set("Accept", "text/event-stream")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-		req.AddCookie(&http.Cookie{Name: "wf_session", Value: c.token})
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("connect to event stream: %w", err)
-	}
-	return resp, nil
-}
-
-// RefreshPortfolio triggers a portfolio update (incremental market sync + recalculation).
-// The Wealthfolio API returns 202 Accepted and processes asynchronously.
-// We subscribe to the SSE event stream to wait for completion or error.
-func (c *Client) RefreshPortfolio(ctx context.Context) error {
-	if err := c.ensureAuth(ctx); err != nil {
-		return fmt.Errorf("authenticate: %w", err)
-	}
-
-	// Open SSE connection BEFORE triggering update so we don't miss the event.
-	sseCtx, sseCancel := context.WithTimeout(ctx, 90*time.Second)
-	defer sseCancel()
-
-	sseResp, err := c.connectEventStream(sseCtx)
-	if err != nil {
-		return err
-	}
-
-	// Retry once on 401: re-authenticate and reconnect.
-	if sseResp.StatusCode == http.StatusUnauthorized {
-		_ = sseResp.Body.Close()
-		c.token = ""
-		if err := c.authenticate(ctx); err != nil {
-			return fmt.Errorf("re-authenticate for event stream: %w", err)
-		}
-		sseResp, err = c.connectEventStream(sseCtx)
-		if err != nil {
-			return err
-		}
-	}
-
-	defer func() { _ = sseResp.Body.Close() }()
-
-	if sseResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(sseResp.Body)
-		return fmt.Errorf("event stream returned status %d: %s", sseResp.StatusCode, string(body))
-	}
-
-	// Now trigger the portfolio update with an empty JSON body.
-	_, err = c.doAuthenticatedRequest(ctx, http.MethodPost, "/api/v1/portfolio/update", []byte("{}"))
-	if err != nil {
-		return fmt.Errorf("trigger portfolio update: %w", err)
-	}
-
-	// Read SSE events until we see portfolio:update-complete or portfolio:update-error.
-	return c.waitForPortfolioEvent(sseCtx, sseResp.Body)
-}
-
-// waitForPortfolioEvent reads an SSE stream and returns when a portfolio completion
-// or error event is received.
-func (c *Client) waitForPortfolioEvent(ctx context.Context, body io.Reader) error {
-	scanner := bufio.NewScanner(body)
-	var currentEvent string
-
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("timeout waiting for portfolio update to complete")
-		default:
-		}
-
-		line := scanner.Text()
-
-		if strings.HasPrefix(line, "event:") {
-			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		} else if line == "" {
-			// Empty line = end of event
-			switch currentEvent {
-			case "portfolio:update-complete":
-				return nil
-			case "portfolio:update-error":
-				return fmt.Errorf("portfolio update failed on server side")
-			}
-			currentEvent = ""
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("reading event stream: %w", err)
-	}
-
-	return fmt.Errorf("event stream closed before receiving completion event")
 }
 
 // SearchActivities searches activities with pagination and optional filters.
@@ -439,62 +333,4 @@ func (c *Client) SearchActivities(ctx context.Context, page, pageSize int, accou
 		Activities: activities,
 		TotalCount: resp.Meta.TotalRowCount,
 	}, nil
-}
-
-// GetPerformanceHistory retrieves performance metrics for a given scope and date range.
-func (c *Client) GetPerformanceHistory(ctx context.Context, itemType, itemID, startDate, endDate string, accountIDs []string) (*portfolio.PerformanceHistory, error) {
-	body := map[string]interface{}{
-		"itemType":  itemType,
-		"itemId":    itemID,
-		"startDate": startDate,
-		"endDate":   endDate,
-	}
-	if itemType == "account" && len(accountIDs) > 0 {
-		body["filter"] = map[string]interface{}{
-			"type":       "accounts",
-			"accountIds": accountIDs,
-		}
-	}
-
-	reqBody, _ := json.Marshal(body)
-	data, err := c.doAuthenticatedRequest(ctx, http.MethodPost, "/api/v1/performance/history", reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("get performance history: %w", err)
-	}
-
-	var perf portfolio.PerformanceHistory
-	if err := json.Unmarshal(data, &perf); err != nil {
-		return nil, fmt.Errorf("decode performance history: %w", err)
-	}
-
-	return &perf, nil
-}
-
-// GetPerformanceSummary retrieves detailed performance analytics for a given scope and date range.
-func (c *Client) GetPerformanceSummary(ctx context.Context, itemType, itemID, startDate, endDate string, accountIDs []string) (*portfolio.PerformanceSummary, error) {
-	body := map[string]interface{}{
-		"itemType":  itemType,
-		"itemId":    itemID,
-		"startDate": startDate,
-		"endDate":   endDate,
-	}
-	if itemType == "account" && len(accountIDs) > 0 {
-		body["filter"] = map[string]interface{}{
-			"type":       "accounts",
-			"accountIds": accountIDs,
-		}
-	}
-
-	reqBody, _ := json.Marshal(body)
-	data, err := c.doAuthenticatedRequest(ctx, http.MethodPost, "/api/v1/performance/summary", reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("get performance summary: %w", err)
-	}
-
-	var summary portfolio.PerformanceSummary
-	if err := json.Unmarshal(data, &summary); err != nil {
-		return nil, fmt.Errorf("decode performance summary: %w", err)
-	}
-
-	return &summary, nil
 }
