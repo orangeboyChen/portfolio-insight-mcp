@@ -80,6 +80,8 @@ func (f fixture) handler(t *testing.T) http.HandlerFunc {
 			f.valuation(t, w, r)
 		case "POST /api/v1/holdings/query":
 			f.holdings(t, w, r)
+		case "GET /api/v1/market-data/quotes/history":
+			_, _ = fmt.Fprint(w, "[]")
 		case "POST /api/v1/performance/summary":
 			f.performance(t, w, r)
 		case "POST /api/v1/portfolio/update":
@@ -132,8 +134,9 @@ func (f fixture) holdings(t *testing.T, w http.ResponseWriter, r *http.Request) 
 	t.Helper()
 	var body struct {
 		Filter struct {
-			Type      string
-			AccountID string
+			Type       string
+			AccountID  string
+			AccountIDs []string
 		}
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -142,6 +145,16 @@ func (f fixture) holdings(t *testing.T, w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	id := body.Filter.AccountID
+	if body.Filter.Type == "accounts" {
+		if strings.Join(body.Filter.AccountIDs, ",") != "cash,broker" {
+			t.Errorf("unexpected grouped holding scope: %+v", body.Filter)
+		}
+		_, _ = fmt.Fprint(w, `[{"id":"aggregate","accountId":"aggregate","sourceAccountIds":["cash","broker"],
+			"instrument":{"id":"symbol-1","symbol":"TEST","assetClass":"Equity"},"weight":"1",
+			"baseCurrency":"CAD","localCurrency":"CAD","marketValue":{"base":145,"local":145},
+			"costBasis":{"base":140,"local":140}}]`)
+		return
+	}
 	if f.mixedScope {
 		// Wealthfolio's All selection includes inactive, non-archived accounts.
 		// It merges A (100) and B (900) for the same symbol.
@@ -360,6 +373,8 @@ func TestReportingOverStreamableHTTP(t *testing.T) {
 	check(t, overview, "weekChange.gainPct", "1.2500")
 	check(t, overview, "monthChange.returnMethod", "timeWeighted")
 	check(t, overview, "monthChange.endDate", daily["asOfDate"])
+	allocation := call(t, session, "get_asset_allocation", nil, "")
+	check(t, allocation, "totalMarketValue.base.amount", float64(145))
 
 	performance := call(t, session, "get_performance_summary", map[string]string{
 		"startDate": "2025-12-01", "endDate": "2025-12-08",
@@ -457,6 +472,10 @@ func TestActivityScopeAndCashFlow(t *testing.T) {
 		payload := call(t, connectFixture(t, fixture{mixedScope: true}), "get_portfolio_overview", nil, "")
 		check(t, payload, "accountCount", float64(1))
 		check(t, payload, "totalMarketValue.base.amount", float64(100))
+	})
+	t.Run("small cash amount keeps decimal precision", func(t *testing.T) {
+		payload := call(t, connectFixture(t, fixture{cashBase: "1e-5"}), "get_portfolio_overview", nil, "")
+		check(t, payload, "totalMarketValue.base.amount", 55.00001)
 	})
 	t.Run("cash deposit changes value with zero investment gain", func(t *testing.T) {
 		payload := call(t, connectFixture(t, fixture{depositOnly: true}), "get_daily_gain_loss", nil, "")

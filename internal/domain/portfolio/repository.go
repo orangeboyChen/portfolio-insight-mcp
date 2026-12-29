@@ -10,6 +10,9 @@ type Repository interface {
 	// GetAllHoldings retrieves all holdings across all accounts.
 	GetAllHoldings(ctx context.Context) ([]Holding, error)
 
+	// GetScopedHoldings retrieves positions aggregated after Wealthfolio applies the explicit account scope.
+	GetScopedHoldings(ctx context.Context, accountIDs []string) ([]Holding, error)
+
 	// GetHoldingsByAccount retrieves holdings for a specific account.
 	GetHoldingsByAccount(ctx context.Context, accountID string) ([]Holding, error)
 

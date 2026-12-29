@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/orangeboyChen/portfolio-insight-mcp/internal/domain/portfolio"
@@ -231,22 +234,22 @@ func summarizeHoldings(scope reportScope, holdings []portfolio.Holding) (*Portfo
 	overview.TotalGainLoss = gain.availableMoney(scope.BaseCurrency)
 	overview.TotalDayChange = change.availableMoney(scope.BaseCurrency)
 	for _, item := range []struct {
-		sum   moneySum
-		field string
-	}{{cost, "costBasis"}, {gain, "unrealizedGain"}, {change, "dayChange"}, {previous, "prevCloseValue"}} {
-		if item.sum.unavailable {
+		unavailable bool
+		field       string
+	}{{cost.unavailable, "costBasis"}, {gain.unavailable, "unrealizedGain"}, {change.unavailable, "dayChange"}, {previous.unavailable, "prevCloseValue"}} {
+		if item.unavailable {
 			overview.Warnings = append(overview.Warnings, "At least one holding is missing "+item.field+".")
 		}
 	}
 	var err error
 	if !cost.unavailable && !gain.unavailable {
-		overview.TotalGainLossPct, err = formattedPercent(gain.base, cost.base)
+		overview.TotalGainLossPct, err = formattedPercent(gain.base.float64Value(), cost.base.float64Value())
 		if err != nil {
 			return nil, err
 		}
 	}
 	if !previous.unavailable && !change.unavailable {
-		overview.TotalDayChangePct, err = formattedPercent(change.base, previous.base)
+		overview.TotalDayChangePct, err = formattedPercent(change.base.float64Value(), previous.base.float64Value())
 		if err != nil {
 			return nil, err
 		}
@@ -256,7 +259,7 @@ func summarizeHoldings(scope reportScope, holdings []portfolio.Holding) (*Portfo
 
 // moneySum keeps a local total only while every amount uses the same local currency.
 type moneySum struct {
-	local, base   float64
+	local, base   decimalTotal
 	localCurrency string
 	mixed         bool
 	unavailable   bool
@@ -279,29 +282,58 @@ func (s *moneySum) addOptional(amount portfolio.MoneyAmount, currency, field str
 }
 
 func (s *moneySum) add(local, base json.Number, currency, field string) error {
-	l, err := requiredNumber(local, field+".local")
-	if err != nil {
-		return err
-	}
-	b, err := requiredNumber(base, field+".base")
-	if err != nil {
-		return err
-	}
 	if s.localCurrency == "" {
 		s.localCurrency = currency
 	}
 	s.mixed = s.mixed || s.localCurrency != currency
 	if !s.mixed {
-		s.local += l
+		if err := s.local.add(local, field+".local"); err != nil {
+			return err
+		}
+	} else if _, err := requiredNumber(local, field+".local"); err != nil {
+		return err
 	}
-	s.base += b
-	if math.IsInf(s.local, 0) || math.IsInf(s.base, 0) {
+	return s.base.add(base, field+".base")
+}
+
+// decimalTotal keeps the exact finite decimal received from Wealthfolio.
+type decimalTotal struct {
+	big.Rat
+}
+
+func (s *decimalTotal) add(amount json.Number, field string) error {
+	if _, err := requiredNumber(amount, field); err != nil {
+		return err
+	}
+	// Bound exponent expansion before parsing a decimal written in scientific notation.
+	if i := strings.IndexAny(amount.String(), "eE"); i >= 0 {
+		exponent, err := strconv.Atoi(amount.String()[i+1:])
+		if err != nil || exponent < -324 || exponent > 308 {
+			return fmt.Errorf("%s exponent is outside the supported numeric range", field)
+		}
+	}
+	var decimal big.Rat
+	if _, ok := decimal.SetString(amount.String()); !ok {
+		return fmt.Errorf("%s is not a supported decimal", field)
+	}
+	s.Add(&s.Rat, &decimal)
+	if math.IsInf(s.float64Value(), 0) {
 		return fmt.Errorf("%s aggregate is outside the supported numeric range", field)
 	}
 	return nil
 }
 
-func (s moneySum) availableMoney(base string) *portfolio.DualMoney {
+func (s *decimalTotal) float64Value() float64 {
+	value, _ := s.Float64()
+	return value
+}
+
+func (s *decimalTotal) number() json.Number {
+	scale, _ := s.FloatPrec()
+	return json.Number(s.FloatString(scale))
+}
+
+func (s *moneySum) availableMoney(base string) *portfolio.DualMoney {
 	if s.unavailable {
 		return nil
 	}
@@ -309,9 +341,11 @@ func (s moneySum) availableMoney(base string) *portfolio.DualMoney {
 	return &money
 }
 
-func (s moneySum) money(base string) portfolio.DualMoney {
-	if s.mixed || s.localCurrency == "" {
-		return makeDualMoney(s.base, s.base, base, base)
+func (s *moneySum) money(base string) portfolio.DualMoney {
+	baseMoney := portfolio.Money{Amount: s.base.number(), Currency: base}
+	localMoney := baseMoney
+	if !s.mixed && s.localCurrency != "" {
+		localMoney = portfolio.Money{Amount: s.local.number(), Currency: s.localCurrency}
 	}
-	return makeDualMoney(s.local, s.base, s.localCurrency, base)
+	return portfolio.DualMoney{Base: baseMoney, Local: localMoney}
 }

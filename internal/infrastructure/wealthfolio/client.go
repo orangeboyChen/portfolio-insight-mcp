@@ -209,15 +209,24 @@ func (c *Client) GetAllHoldings(ctx context.Context) ([]portfolio.Holding, error
 	return holdings, nil
 }
 
+// GetScopedHoldings retrieves positions grouped across an explicit account list.
+func (c *Client) GetScopedHoldings(ctx context.Context, accountIDs []string) ([]portfolio.Holding, error) {
+	return c.getHoldings(ctx, map[string]any{"type": "accounts", "accountIds": accountIDs})
+}
+
 // GetHoldingsByAccount retrieves unmerged holdings for a specific account.
 func (c *Client) GetHoldingsByAccount(ctx context.Context, accountID string) ([]portfolio.Holding, error) {
-	body := map[string]any{"filter": map[string]string{"type": "account", "accountId": accountID}}
+	return c.getHoldings(ctx, map[string]any{"type": "account", "accountId": accountID})
+}
+
+func (c *Client) getHoldings(ctx context.Context, filter map[string]any) ([]portfolio.Holding, error) {
+	body := map[string]any{"filter": filter}
 	holdings, err := readJSON[[]portfolio.Holding](ctx, c, http.MethodPost, "/api/v1/holdings/query", body)
 	if err != nil {
 		return nil, err
 	}
 	if holdings == nil {
-		return nil, fmt.Errorf("single-account holdings response is null")
+		return nil, fmt.Errorf("scoped holdings response is null")
 	}
 	return holdings, nil
 }

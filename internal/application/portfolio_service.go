@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +47,34 @@ func (s *PortfolioService) activeHoldings(ctx context.Context, accounts []portfo
 			seen[position.ID] = true
 		}
 		holdings = append(holdings, positions...)
+	}
+	return holdings, nil
+}
+
+// groupedHoldings keeps the upstream allocation weights and grouped position shape.
+func (s *PortfolioService) groupedHoldings(ctx context.Context, accounts []portfolio.Account) ([]portfolio.Holding, error) {
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(accounts))
+	allowed := make(map[string]bool, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, account.ID)
+		allowed[account.ID] = true
+	}
+	holdings, err := s.repo.GetScopedHoldings(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range holdings {
+		if len(h.SourceAccountIDs) == 0 && !allowed[h.AccountID] {
+			return nil, fmt.Errorf("scoped holding has an out-of-scope account")
+		}
+		for _, accountID := range h.SourceAccountIDs {
+			if !allowed[accountID] {
+				return nil, fmt.Errorf("scoped holding has an out-of-scope source account")
+			}
+		}
 	}
 	return holdings, nil
 }
@@ -100,7 +129,7 @@ func (s *PortfolioService) GetAssetAllocation(ctx context.Context) (*AssetAlloca
 		return nil, fmt.Errorf("get accounts: %w", err)
 	}
 
-	holdings, err := s.activeHoldings(ctx, accounts)
+	holdings, err := s.groupedHoldings(ctx, accounts)
 	if err != nil {
 		return nil, fmt.Errorf("get all holdings: %w", err)
 	}
@@ -227,7 +256,7 @@ func (s *PortfolioService) GetHoldingsDetail(ctx context.Context) ([]portfolio.H
 		accountMap[a.ID] = a.Name
 	}
 
-	holdings, err := s.activeHoldings(ctx, accounts)
+	holdings, err := s.groupedHoldings(ctx, accounts)
 	if err != nil {
 		return nil, fmt.Errorf("get all holdings: %w", err)
 	}
@@ -313,8 +342,17 @@ func (s *PortfolioService) GetHoldingsDetail(ctx context.Context) ([]portfolio.H
 
 	details := make([]portfolio.HoldingDetail, 0, len(holdings))
 	for i, h := range holdings {
+		accountName := accountMap[h.AccountID]
+		if accountName == "" && len(h.SourceAccountIDs) > 0 {
+			names := make([]string, 0, len(h.SourceAccountIDs))
+			for _, id := range h.SourceAccountIDs {
+				names = append(names, accountMap[id])
+			}
+			accountName = strings.Join(names, ", ")
+		}
+
 		d := portfolio.HoldingDetail{
-			AccountName:   accountMap[h.AccountID],
+			AccountName:   accountName,
 			Symbol:        h.Instrument.Symbol,
 			Name:          h.Instrument.Name,
 			AssetClass:    h.Instrument.AssetClass,
