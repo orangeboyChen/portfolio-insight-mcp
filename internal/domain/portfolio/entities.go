@@ -60,72 +60,54 @@ type Account struct {
 	Name         string `json:"name"`
 	AccountType  string `json:"accountType"`
 	Currency     string `json:"currency"`
-	IsActive     bool   `json:"isActive"`
+	IsActive     *bool  `json:"isActive"`
+	IsArchived   *bool  `json:"isArchived"`
 	TrackingMode string `json:"trackingMode"`
 	Group        string `json:"group,omitempty"`
 	PlatformID   string `json:"platformId,omitempty"`
 }
 
-// AccountPerformance represents account-level daily performance summary.
-// Numeric fields use json.Number to handle both string and number JSON values.
-type AccountPerformance struct {
-	AccountID                string      `json:"accountId"`
-	AccountName              string      `json:"accountName"`
-	AccountCurrency          string      `json:"accountCurrency"`
-	BaseCurrency             string      `json:"baseCurrency"`
-	FxRateToBase             json.Number `json:"fxRateToBase"`
-	TotalValue               json.Number `json:"totalValue"`
-	TotalGainLossAmount      json.Number `json:"totalGainLossAmount"`
-	CumulativeReturnPercent  json.Number `json:"cumulativeReturnPercent"`
-	DayGainLossAmount        json.Number `json:"dayGainLossAmount"`
-	DayReturnPercentModDietz json.Number `json:"dayReturnPercentModDietz"`
-	PortfolioWeight          json.Number `json:"portfolioWeight"`
+// Settings contains the Wealthfolio reporting currency and valuation timezone.
+type Settings struct {
+	BaseCurrency string  `json:"baseCurrency"`
+	Timezone     *string `json:"timezone"`
 }
 
-// PortfolioSummary aggregates the total daily gain/loss across all accounts.
-type PortfolioSummary struct {
-	TotalDayGainLoss    DualMoney            `json:"totalDayGainLoss"`
-	TotalDayGainLossPct string               `json:"totalDayGainLossPct"`
-	TotalValue          DualMoney            `json:"totalValue"`
-	BaseCurrency        string               `json:"baseCurrency"`
-	Accounts            []AccountPerformance `json:"accounts"`
+// AccountValuation is the stored Wealthfolio valuation for a calendar date.
+type AccountValuation struct {
+	AccountID       string      `json:"accountId"`
+	AccountCurrency string      `json:"accountCurrency"`
+	BaseCurrency    string      `json:"baseCurrency"`
+	ValuationDate   string      `json:"valuationDate"`
+	ValueStatus     string      `json:"valueStatus"`
+	TotalValue      json.Number `json:"totalValue"`
+	TotalValueBase  json.Number `json:"totalValueBase"`
+	FxRateToBase    json.Number `json:"fxRateToBase"`
 }
 
-// PerformanceHistory represents historical performance metrics for a given period.
-type PerformanceHistory struct {
-	ID              string      `json:"id"`
-	Currency        string      `json:"currency"`
-	PeriodGain      json.Number `json:"periodGain"`
-	PeriodReturn    json.Number `json:"periodReturn"`
-	CumulativeTWR   json.Number `json:"cumulativeTwr"`
-	AnnualizedTWR   json.Number `json:"annualizedTwr"`
-	Volatility      json.Number `json:"volatility"`
-	MaxDrawdown     json.Number `json:"maxDrawdown"`
-	PeriodStartDate string      `json:"periodStartDate"`
-	PeriodEndDate   string      `json:"periodEndDate"`
+// ReturnView holds a Wealthfolio decimal return ratio and its availability.
+type ReturnView struct {
+	Period            json.Number `json:"period"`
+	Annualized        json.Number `json:"annualized"`
+	UnavailableReason string      `json:"unavailableReason"`
 }
 
-// PerformanceSummary holds detailed performance analytics from Wealthfolio's
-// /performance/summary endpoint. Fields use json.Number to preserve precision.
-type PerformanceSummary struct {
-	ID                      string      `json:"id"`
-	Currency                string      `json:"currency"`
-	PeriodStartDate         string      `json:"periodStartDate"`
-	PeriodEndDate           string      `json:"periodEndDate"`
-	PeriodGain              json.Number `json:"periodGain"`
-	PeriodReturn            json.Number `json:"periodReturn"`
-	SimpleReturn            json.Number `json:"simpleReturn"`
-	AnnualizedSimpleReturn  json.Number `json:"annualizedSimpleReturn"`
-	CumulativeTWR           json.Number `json:"cumulativeTwr"`
-	AnnualizedTWR           json.Number `json:"annualizedTwr"`
-	CumulativeModifiedDietz json.Number `json:"cumulativeModifiedDietz"`
-	AnnualizedModifiedDietz json.Number `json:"annualizedModifiedDietz"`
-	Volatility              json.Number `json:"volatility"`
-	MaxDrawdown             json.Number `json:"maxDrawdown"`
-	IsHoldingsMode          bool        `json:"isHoldingsMode"`
-	ReturnMethod            string      `json:"returnMethod"`
-	IsMixedTrackingMode     bool        `json:"isMixedTrackingMode"`
-	Warnings                []string    `json:"warnings"`
+// Performance is the normalized result of Wealthfolio's performance summary API.
+type Performance struct {
+	Currency          string
+	StartDate         string
+	EndDate           string
+	Gain              json.Number
+	GainBasis         string
+	GainStatus        string
+	Quality           string
+	Warnings          []string
+	TWR               ReturnView
+	MoneyWeighted     ReturnView
+	ValueReturn       ReturnView
+	ValueReturnMethod string
+	Volatility        json.Number
+	MaxDrawdown       json.Number
 }
 
 // QuoteRecord represents a single historical price quote.
