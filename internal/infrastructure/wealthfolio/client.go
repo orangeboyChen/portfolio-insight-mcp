@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orangeboyChen/portfolio-insight-mcp/internal/domain/portfolio"
@@ -17,7 +19,8 @@ type Client struct {
 	baseURL    string
 	password   string
 	httpClient *http.Client
-	token      string
+	token      atomic.Pointer[string]
+	refreshMu  sync.Mutex
 }
 
 // NewClient creates a new Wealthfolio API client.
@@ -71,7 +74,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 	// Extract token from cookies
 	for _, cookie := range loginResp.Cookies() {
 		if cookie.Name == "wf_session" {
-			c.token = cookie.Value
+			c.token.Store(&cookie.Value)
 			return nil
 		}
 	}
@@ -88,7 +91,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 
 // ensureAuth ensures we have a valid authentication token.
 func (c *Client) ensureAuth(ctx context.Context) error {
-	if c.token != "" {
+	if c.token.Load() != nil {
 		return nil
 	}
 	return c.authenticate(ctx)
@@ -103,8 +106,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if token := c.token.Load(); token != nil {
+		req.Header.Set("Authorization", "Bearer "+*token)
 	}
 
 	return c.httpClient.Do(req)
@@ -129,11 +132,11 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func(body io.ReadCloser) { _ = body.Close() }(resp.Body)
 
 	// Retry on 401
 	if resp.StatusCode == http.StatusUnauthorized {
-		c.token = ""
+		c.token.Store(nil)
 		if err := c.authenticate(ctx); err != nil {
 			return nil, fmt.Errorf("re-authenticate: %w", err)
 		}
@@ -144,7 +147,7 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = resp.Body.Close() }()
+		defer func(body io.ReadCloser) { _ = body.Close() }(resp.Body)
 	}
 
 	if expectedStatus != 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != expectedStatus {
@@ -245,13 +248,6 @@ func (c *Client) GetQuoteHistory(ctx context.Context, symbol string) ([]portfoli
 	}
 
 	return quotes, nil
-}
-
-// RefreshPortfolio requests an incremental market sync and recalculation.
-func (c *Client) RefreshPortfolio(ctx context.Context) error {
-	// The response has no job ID and SSE events are broadcast for all jobs.
-	_, err := c.request(ctx, http.MethodPost, "/api/v1/portfolio/update", []byte("{}"), http.StatusAccepted)
-	return err
 }
 
 // SearchActivities searches activities with pagination and optional filters.

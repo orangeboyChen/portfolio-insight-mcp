@@ -176,3 +176,10 @@ type HoldingDetail struct {
 	Weight         string    `json:"weight"`
 	AsOfDate       string    `json:"asOfDate"`
 }
+
+// RefreshResult separates request acceptance from the uncorrelated SSE observation.
+type RefreshResult struct {
+	Status           string `json:"status"`
+	CompletionStatus string `json:"completionStatus"`
+	Observation      string `json:"observation"`
+}

@@ -52,6 +52,8 @@ const fixtureAccounts = `[
 
 func (f fixture) handler(t *testing.T) http.HandlerFunc {
 	t.Helper()
+	subscribed := make(chan struct{})
+	triggered := make(chan struct{})
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
@@ -84,7 +86,22 @@ func (f fixture) handler(t *testing.T) http.HandlerFunc {
 			_, _ = fmt.Fprint(w, "[]")
 		case "POST /api/v1/performance/summary":
 			f.performance(t, w, r)
+		case "GET /api/v1/events/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			close(subscribed)
+			w.(http.Flusher).Flush()
+			select {
+			case <-triggered:
+				_, _ = fmt.Fprint(w, "event: market:sync-start\ndata: null\n\nevent: market:sync-complete\ndata: {\"failed_syncs\":[]}\n\nevent: portfolio:update-start\ndata: null\n\nevent: portfolio:update-complete\ndata: null\n\n")
+			case <-r.Context().Done():
+			}
 		case "POST /api/v1/portfolio/update":
+			select {
+			case <-subscribed:
+			default:
+				t.Error("refresh POST arrived before the SSE subscription")
+			}
+			close(triggered)
 			if f.refreshStatus != 0 {
 				w.WriteHeader(f.refreshStatus)
 			} else {
@@ -385,7 +402,10 @@ func TestReportingOverStreamableHTTP(t *testing.T) {
 	check(t, performance, "returnViews.returnOnCost.period", nil)
 	check(t, performance, "volatility", "0.0000")
 	check(t, performance, "maxDrawdown", "-1.2500")
-	check(t, call(t, session, "refresh_portfolio", nil, ""), "completionStatus", "unavailable")
+	refresh := call(t, session, "refresh_portfolio", nil, "")
+	check(t, refresh, "status", "accepted")
+	check(t, refresh, "completionStatus", "unconfirmed")
+	check(t, refresh, "observation", "completionObserved")
 	call(t, session, "get_performance_summary", map[string]string{"endDate": "2099-01-01"}, "last completed")
 	call(t, session, "get_performance_summary", map[string]string{"startDate": "2025-13-01"}, "startDate")
 }

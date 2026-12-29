@@ -23,8 +23,8 @@ func NewPortfolioService(repo portfolio.Repository) *PortfolioService {
 	return &PortfolioService{repo: repo, now: time.Now}
 }
 
-// RefreshPortfolio requests an asynchronous Wealthfolio update.
-func (s *PortfolioService) RefreshPortfolio(ctx context.Context) error {
+// RefreshPortfolio requests a Wealthfolio update and observes the shared event stream.
+func (s *PortfolioService) RefreshPortfolio(ctx context.Context) (portfolio.RefreshResult, error) {
 	return s.repo.RefreshPortfolio(ctx)
 }
 

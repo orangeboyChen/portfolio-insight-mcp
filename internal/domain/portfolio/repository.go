@@ -32,6 +32,6 @@ type Repository interface {
 	// pageSize controls how many records to return, page is 0-based.
 	SearchActivities(ctx context.Context, page, pageSize int, accountIDs []string, activityTypes []string) (*ActivitySearchResult, error)
 
-	// RefreshPortfolio requests an asynchronous quote sync and portfolio update.
-	RefreshPortfolio(ctx context.Context) error
+	// RefreshPortfolio requests an update and observes its shared event stream.
+	RefreshPortfolio(ctx context.Context) (RefreshResult, error)
 }

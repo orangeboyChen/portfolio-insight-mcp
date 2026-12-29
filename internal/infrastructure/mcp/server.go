@@ -35,7 +35,7 @@ func NewServer(svc *application.PortfolioService) *Server {
 	// Register tools
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "refresh_portfolio",
-		Description: "Queue a Wealthfolio market quote sync and portfolio recalculation. A successful response means the server accepted the request. Check report dates and availability when reading results.",
+		Description: "Request a Wealthfolio update and wait up to 90 seconds for a market sync and portfolio update sequence on the shared SSE stream. The observation cannot identify this request. Verify effective valuation dates and data quality before reporting.",
 	}, newRefreshPortfolioHandler(svc))
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -145,7 +145,8 @@ type emptyInput struct{}
 
 func newRefreshPortfolioHandler(svc *application.PortfolioService) func(ctx context.Context, req *mcp.CallToolRequest, input emptyInput) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, req *mcp.CallToolRequest, input emptyInput) (*mcp.CallToolResult, any, error) {
-		if err := svc.RefreshPortfolio(ctx); err != nil {
+		result, err := svc.RefreshPortfolio(ctx)
+		if err != nil {
 			log.Printf("ERROR refresh_portfolio: %v", err)
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("failed to refresh portfolio: %v", err)}},
@@ -153,9 +154,7 @@ func newRefreshPortfolioHandler(svc *application.PortfolioService) func(ctx cont
 			}, nil, nil
 		}
 
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"accepted","completionStatus":"unavailable"}`}},
-		}, nil, nil
+		return reportResult(result)
 	}
 }
 
