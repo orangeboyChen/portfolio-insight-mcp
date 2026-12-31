@@ -40,7 +40,7 @@ func NewServer(svc *application.PortfolioService) *Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_daily_gain_loss",
-		Description: "Report performance for the last completed Wealthfolio calendar day and its stored closing account valuations. Includes active non-archived securities, cryptocurrency and cash accounts. Use totalDayGainLoss.base for base-currency period gain and performance.returnMethod for the return method. The calendar cutoff can include weekends and holidays. A live holdings snapshot uses a different valuation and change basis.",
+		Description: "Report performance for the last completed Wealthfolio calendar day and its stored closing account valuations. Includes active non-archived securities, cryptocurrency and cash accounts. Empty transaction accounts with no activities, holdings or valuations at either period boundary may be listed in excludedAccounts. When valuationCoverage is partial, accountCount and every dated total describe only the covered subset; eligibleAccountCount is the original scope, not the reported total. No dated zero is fabricated. Use totalDayGainLoss.base for base-currency period gain and performance.returnMethod for the return method. The calendar cutoff can include weekends and holidays. A live holdings snapshot uses a different valuation and change basis.",
 	}, newDailyGainLossHandler(svc))
 
 	mcp.AddTool(server, &mcp.Tool{

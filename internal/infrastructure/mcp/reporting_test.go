@@ -25,6 +25,8 @@ type fixture struct {
 	valuationFX   string
 	valueStatus   string
 	noValuation   bool
+	cryptoHistory string
+	onlyCrypto    bool
 	periodAmount  string
 	gainStatus    string
 	gainBasis     *string
@@ -71,6 +73,17 @@ func (f fixture) handler(t *testing.T) http.HandlerFunc {
 				  {"id":"broker","name":"A","accountType":"SECURITIES","currency":"CAD","isActive":true,"isArchived":false},
 				  {"id":"hidden","name":"B","accountType":"SECURITIES","currency":"CAD","isActive":false,"isArchived":false}
 				]`)
+			case f.cryptoHistory != "":
+				mode := "TRANSACTIONS"
+				if f.cryptoHistory == "holdingsMode" {
+					mode = "HOLDINGS"
+				}
+				account := fmt.Sprintf(`{"id":"crypto","name":"Crypto","accountType":"CRYPTOCURRENCY","currency":"CAD","trackingMode":%q,"isActive":true,"isArchived":false}`, mode)
+				if f.onlyCrypto {
+					_, _ = fmt.Fprintf(w, "[%s]", account)
+				} else {
+					_, _ = fmt.Fprintf(w, "%s,%s]", strings.TrimSuffix(fixtureAccounts, "]"), account)
+				}
 			case f.empty:
 				_, _ = fmt.Fprint(w, "[]")
 			case f.badAccount:
@@ -82,6 +95,32 @@ func (f fixture) handler(t *testing.T) http.HandlerFunc {
 			f.valuation(t, w, r)
 		case "POST /api/v1/holdings/query":
 			f.holdings(t, w, r)
+		case "POST /api/v1/activities/search":
+			var body struct {
+				Page               int
+				PageSize           int
+				AccountIDFilter    []string
+				ActivityTypeFilter []string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body.Page != 0 || body.PageSize != 1 || strings.Join(body.AccountIDFilter, ",") != "crypto" || len(body.ActivityTypeFilter) != 0 {
+				t.Errorf("unexpected empty account activity probe: %+v", body)
+			}
+			switch f.cryptoHistory {
+			case "activities":
+				_, _ = fmt.Fprint(w, `{"data":[{"id":"old","accountId":"crypto"}],"meta":{"totalRowCount":1}}`)
+			case "missingActivityCount":
+				_, _ = fmt.Fprint(w, `{"data":[],"meta":{}}`)
+			case "nullActivityRows":
+				_, _ = fmt.Fprint(w, `{"data":null,"meta":{"totalRowCount":0}}`)
+			default:
+				_, _ = fmt.Fprint(w, `{"data":[],"meta":{"totalRowCount":0}}`)
+			}
+
 		case "GET /api/v1/market-data/quotes/history":
 			_, _ = fmt.Fprint(w, "[]")
 		case "POST /api/v1/performance/summary":
@@ -122,6 +161,27 @@ func (f fixture) valuation(t *testing.T, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	date := query.Get("endDate")
+	if query.Get("accountId") == "crypto" && f.cryptoHistory != "" {
+		end := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+		start := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+		if query.Get("startDate") != date || (date != end && date != start) {
+			t.Errorf("unexpected crypto valuation range: %s", query.Encode())
+		}
+		row := fmt.Sprintf(`{"accountId":"crypto","valuationDate":%q,"accountCurrency":"CAD","baseCurrency":"CAD","valueStatus":"complete","totalValue":1,"totalValueBase":1,"fxRateToBase":1}`, date)
+		switch {
+		case f.cryptoHistory == "duplicates":
+			_, _ = fmt.Fprintf(w, "[%s,%s]", row, row)
+		case f.cryptoHistory == "wrongDate":
+			_, _ = fmt.Fprint(w, `[{"accountId":"crypto","valuationDate":"2000-01-01"}]`)
+		case f.cryptoHistory == "nullValuations":
+			_, _ = fmt.Fprint(w, "null")
+		case f.cryptoHistory == "opening" && date == start:
+			_, _ = fmt.Fprintf(w, "[%s]", row)
+		default:
+			_, _ = fmt.Fprint(w, "[]")
+		}
+		return
+	}
 	if query.Get("startDate") != date || date != time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly) {
 		t.Errorf("unexpected historical valuation range: %s", query.Encode())
 	}
@@ -162,6 +222,17 @@ func (f fixture) holdings(t *testing.T, w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	id := body.Filter.AccountID
+	if id == "crypto" && f.cryptoHistory != "" {
+		if body.Filter.Type != "account" {
+			t.Errorf("wrong verification holding scope: %+v", body.Filter)
+		}
+		if f.cryptoHistory == "holdings" {
+			_, _ = fmt.Fprint(w, `[{"id":"position","accountId":"crypto"}]`)
+		} else {
+			_, _ = fmt.Fprint(w, "[]")
+		}
+		return
+	}
 	if body.Filter.Type == "accounts" {
 		if strings.Join(body.Filter.AccountIDs, ",") != "cash,broker" {
 			t.Errorf("unexpected grouped holding scope: %+v", body.Filter)
@@ -504,4 +575,49 @@ func TestActivityScopeAndCashFlow(t *testing.T) {
 		check(t, payload, "totalDayGainLossPct", "0.0000")
 		check(t, payload, "performance.returnMethod", "timeWeighted")
 	})
+}
+
+func TestEmptyTransactionAccountDailyCoverage(t *testing.T) {
+	t.Run("verified unstarted account excluded from both totals and performance scope", func(t *testing.T) {
+		payload := call(t, connectFixture(t, fixture{cryptoHistory: "empty"}), "get_daily_gain_loss", nil, "")
+		check(t, payload, "eligibleAccountCount", float64(3))
+		check(t, payload, "accountCount", float64(2))
+		check(t, payload, "valuationCoverage", "partial")
+		check(t, payload, "scope", "active_non_archived_investment_and_cash_accounts_with_stored_daily_valuations")
+		check(t, payload, "performance.scope", payload["scope"])
+		check(t, payload, "performance.accountCount", float64(2))
+		check(t, payload, "totalValue.base.amount", float64(128))
+		check(t, payload, "totalDayGainLoss.base.amount", 3.25)
+		if len(payload["accounts"].([]any)) != 2 || len(payload["excludedAccounts"].([]any)) != 1 {
+			t.Fatalf("incorrect valuation coverage")
+		}
+		excluded := payload["excludedAccounts"].([]any)[0].(map[string]any)
+		check(t, excluded, "accountId", "crypto")
+		check(t, excluded, "reason", "empty_transaction_account_without_period_valuations")
+	})
+	t.Run("all eligible accounts excluded does not fabricate a closing value", func(t *testing.T) {
+		payload := call(t, connectFixture(t, fixture{cryptoHistory: "empty", onlyCrypto: true}), "get_daily_gain_loss", nil, "")
+		check(t, payload, "eligibleAccountCount", float64(1))
+		check(t, payload, "accountCount", float64(0))
+		check(t, payload, "valuationCoverage", "unavailable")
+		check(t, payload, "asOfDate", nil)
+		check(t, payload, "totalValue", nil)
+		check(t, payload, "totalDayGainLoss", nil)
+		check(t, payload, "performance.status", "unavailable")
+	})
+	for _, tc := range []struct{ state, message string }{
+		{"activities", "expected one account valuation"},
+		{"holdings", "expected one account valuation"},
+		{"opening", "expected one account valuation"},
+		{"holdingsMode", "expected one account valuation"},
+		{"duplicates", "expected one account valuation"},
+		{"wrongDate", "expected one account valuation"},
+		{"nullValuations", "expected one account valuation"},
+		{"missingActivityCount", "verify empty account transaction history"},
+		{"nullActivityRows", "verify empty account transaction history"},
+	} {
+		t.Run(tc.state+" does not pass emptiness proof", func(t *testing.T) {
+			call(t, connectFixture(t, fixture{cryptoHistory: tc.state}), "get_daily_gain_loss", nil, tc.message)
+		})
+	}
 }

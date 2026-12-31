@@ -41,6 +41,9 @@ func (c *Client) GetAccountValuation(ctx context.Context, accountID, date string
 	if err != nil {
 		return portfolio.AccountValuation{}, err
 	}
+	if rows != nil && len(rows) == 0 {
+		return portfolio.AccountValuation{}, fmt.Errorf("expected one account valuation on %s: %w", date, portfolio.ErrAccountValuationNotFound)
+	}
 	if len(rows) != 1 || rows[0].ValuationDate != date || rows[0].AccountID != accountID {
 		return portfolio.AccountValuation{}, fmt.Errorf("expected one account valuation on %s", date)
 	}

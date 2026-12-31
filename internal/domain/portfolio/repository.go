@@ -1,6 +1,13 @@
 package portfolio
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrAccountValuationNotFound identifies an explicitly empty history response for an exact date.
+// Malformed, duplicate or mismatched records must not use this sentinel.
+var ErrAccountValuationNotFound = errors.New("account valuation not found")
 
 // Repository defines the port for accessing portfolio data from external sources.
 type Repository interface {

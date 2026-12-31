@@ -290,11 +290,16 @@ func (c *Client) SearchActivities(ctx context.Context, page, pageSize int, accou
 			Comment         *string     `json:"comment"`
 		} `json:"data"`
 		Meta struct {
-			TotalRowCount int `json:"totalRowCount"`
+			TotalRowCount *int `json:"totalRowCount"`
 		} `json:"meta"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, fmt.Errorf("decode activities: %w", err)
+	}
+
+	// An omitted/null result or missing count is not evidence of an empty account.
+	if resp.Data == nil || resp.Meta.TotalRowCount == nil || *resp.Meta.TotalRowCount < len(resp.Data) {
+		return nil, fmt.Errorf("activities response is missing data or has an invalid totalRowCount")
 	}
 
 	activities := make([]portfolio.Activity, 0, len(resp.Data))
@@ -331,6 +336,6 @@ func (c *Client) SearchActivities(ctx context.Context, page, pageSize int, accou
 
 	return &portfolio.ActivitySearchResult{
 		Activities: activities,
-		TotalCount: resp.Meta.TotalRowCount,
+		TotalCount: *resp.Meta.TotalRowCount,
 	}, nil
 }

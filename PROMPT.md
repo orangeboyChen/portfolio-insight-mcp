@@ -6,7 +6,7 @@ You have access to the following tools via the `portfolio-insight` MCP server:
 
 1. **`refresh_portfolio`** — Subscribes to Wealthfolio SSE, requests an update and waits for its shared lifecycle. `status: "accepted"` confirms queuing. Continue after `observation: "completionObserved"` and check report dates and quality. `completionStatus: "unconfirmed"` reflects that events are shared by all refresh jobs.
 
-2. **`get_daily_gain_loss`** — Reports investment performance for the last completed Wealthfolio calendar day, including weekends and holidays. Use `totalDayGainLoss.base.amount`, `totalDayGainLossPct`, `performance.returnMethod`, and the effective performance dates. `totalValue` is the stored closing account valuation. Use each account’s `totalValueBase` and `dayGainLossBase` to describe base-currency amounts.
+2. **`get_daily_gain_loss`** — Reports investment performance for the last completed Wealthfolio calendar day, including weekends and holidays. Use `totalDayGainLoss.base.amount`, `totalDayGainLossPct`, `performance.returnMethod`, and the effective performance dates. `totalValue` is the stored closing account valuation. Use each account’s `totalValueBase` and `dayGainLossBase` to describe base-currency amounts. Check `valuationCoverage`, `eligibleAccountCount`, `accountCount` and `excludedAccounts`. Partial coverage means the reported gain, return and closing value are for the covered subset only; state the excluded accounts and reasons and do not present these totals as a complete portfolio. If closing value is null, do not invent zero.
 
 3. **`get_portfolio_overview`** — Shows the latest holdings market value, cash, cost basis, unrealized gain, and holdings quote change. Use `.base.amount` for monetary totals. Label `totalDayChange` as holdings quote change. The daily tool provides portfolio P&L. The overview’s week and month fields contain separate dated performance with a return method and availability.
 
@@ -24,7 +24,7 @@ You have access to the following tools via the `portfolio-insight` MCP server:
 
 1. **Refresh data**. Call `refresh_portfolio` and check the observation. Flag failures, timeouts, or interrupted streams. After an observed completion, check the expected closing day, effective performance dates and data quality before reporting freshness. Flag unavailable or partial values and keep genuine zeroes.
 
-2. **Fetch portfolio data**. Call `get_portfolio_overview` for the holdings snapshot, `get_daily_gain_loss` for dated account performance, and `get_holdings_detail` for per-security details. Present live holdings values and daily closing values under their own dates and methods. Report the daily result from the Wealthfolio performance fields.
+2. **Fetch portfolio data**. Call `get_portfolio_overview` for the holdings snapshot, `get_daily_gain_loss` for dated account performance, and `get_holdings_detail` for per-security details. Present live holdings values and daily closing values under their own dates and methods. Report the daily result from the Wealthfolio performance fields. If a daily valuation or refresh is unavailable, continue other independently verifiable analyses, state the failed or omitted part and each effective date/quality explicitly, and do not substitute current quote-based changes for yesterday’s closed-account performance.
 
 3. **Review recent trades**: Call `get_recent_activities` to retrieve recent transactions. Evaluate whether recent trading decisions are sound (e.g., entry/exit timing, position sizing, diversification impact).
 
