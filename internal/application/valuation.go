@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -36,15 +37,60 @@ type dailyAccount struct {
 	Warnings                 []string         `json:"warnings"`
 }
 
+const coveredDailyScope = "active_non_archived_investment_and_cash_accounts_with_stored_daily_valuations"
+
+type excludedDailyAccount struct {
+	AccountID   string `json:"accountId"`
+	AccountName string `json:"accountName"`
+	Reason      string `json:"reason"`
+}
+
 // DailyGainLoss reports stored account valuations and explicitly dated performance.
+// When never-funded transaction accounts have no stored history, every total is restricted to the
+// covered account scope. Exclusions are explicit rather than synthesized as dated zero valuations.
 type DailyGainLoss struct {
 	reportScope
 	valuationMetadata
-	TotalDayGainLoss    *portfolio.DualMoney      `json:"totalDayGainLoss"`
-	TotalDayGainLossPct *string                   `json:"totalDayGainLossPct"`
-	TotalValue          portfolio.DualMoney       `json:"totalValue"`
-	Accounts            []dailyAccount            `json:"accounts"`
-	Performance         *PerformanceSummaryResult `json:"performance"`
+	EligibleAccountCount int                       `json:"eligibleAccountCount"`
+	ValuationCoverage    string                    `json:"valuationCoverage"`
+	ExcludedAccounts     []excludedDailyAccount    `json:"excludedAccounts"`
+	TotalDayGainLoss     *portfolio.DualMoney      `json:"totalDayGainLoss"`
+	TotalDayGainLossPct  *string                   `json:"totalDayGainLossPct"`
+	TotalValue           *portfolio.DualMoney      `json:"totalValue"`
+	Accounts             []dailyAccount            `json:"accounts"`
+	Performance          *PerformanceSummaryResult `json:"performance"`
+}
+
+// canExcludeEmptyAccount requires positive proof of an empty transaction ledger, no live holdings,
+// and no valuation at either period boundary. A currently empty funded account, a holdings-mode
+// account, or malformed/ambiguous upstream data is not evidence of an unstarted account.
+func (s *PortfolioService) canExcludeEmptyAccount(ctx context.Context, account portfolio.Account, period dateRange) (bool, error) {
+	if account.TrackingMode != "TRANSACTIONS" {
+		return false, nil
+	}
+	activities, err := s.repo.SearchActivities(ctx, 0, 1, []string{account.ID}, nil)
+	if err != nil {
+		return false, fmt.Errorf("verify empty account transaction history: %w", err)
+	}
+	if activities == nil || activities.Activities == nil || activities.TotalCount != 0 || len(activities.Activities) != 0 {
+		return false, nil
+	}
+	holdings, err := s.repo.GetHoldingsByAccount(ctx, account.ID)
+	if err != nil {
+		return false, fmt.Errorf("verify empty account holdings: %w", err)
+	}
+	if holdings == nil || len(holdings) != 0 {
+		return false, nil
+	}
+	// If an opening valuation already exists, a missing closing valuation is still a data gap.
+	_, err = s.repo.GetAccountValuation(ctx, account.ID, period.Start)
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, portfolio.ErrAccountValuationNotFound) {
+		return false, fmt.Errorf("verify empty account opening valuation: %w", err)
+	}
+	return true, nil
 }
 
 func (s *PortfolioService) GetDailyGainLoss(ctx context.Context) (*DailyGainLoss, error) {
@@ -53,24 +99,32 @@ func (s *PortfolioService) GetDailyGainLoss(ctx context.Context) (*DailyGainLoss
 		return nil, err
 	}
 	period := scope.previousDays(1)
-	performance, err := s.dailyPerformance(ctx, scope, scope.ids, period)
-	if err != nil {
-		return nil, fmt.Errorf("get daily portfolio performance: %w", err)
-	}
 	result := &DailyGainLoss{
-		reportScope: scope.reportScope, Performance: performance, Accounts: make([]dailyAccount, 0, len(scope.accounts)),
-		valuationMetadata:   valuationMetadata{ValueBasis: "stored_account_valuations", AsOfStatus: "unavailable"},
-		TotalDayGainLossPct: performance.PeriodReturn,
-	}
-	if performance.PeriodGain != nil {
-		result.TotalDayGainLoss = &portfolio.DualMoney{Base: *performance.PeriodGain, Local: *performance.PeriodGain}
+		reportScope: scope.reportScope, Accounts: make([]dailyAccount, 0, len(scope.accounts)),
+		EligibleAccountCount: len(scope.accounts), ValuationCoverage: "complete", ExcludedAccounts: []excludedDailyAccount{},
+		valuationMetadata: valuationMetadata{ValueBasis: "stored_account_valuations", AsOfStatus: "unavailable"},
 	}
 
 	var values moneySum
+	covered := make([]portfolio.Account, 0, len(scope.accounts))
+	coveredIDs := make([]string, 0, len(scope.ids))
 	for _, account := range scope.accounts {
 		row, err := s.repo.GetAccountValuation(ctx, account.ID, period.End)
 		if err != nil {
-			return nil, fmt.Errorf("get daily account valuation: %w", err)
+			if !errors.Is(err, portfolio.ErrAccountValuationNotFound) {
+				return nil, fmt.Errorf("get daily account valuation: %w", err)
+			}
+			empty, verifyErr := s.canExcludeEmptyAccount(ctx, account, period)
+			if verifyErr != nil {
+				return nil, fmt.Errorf("get daily account valuation: %w", verifyErr)
+			}
+			if !empty {
+				return nil, fmt.Errorf("get daily account valuation: %w", err)
+			}
+			result.ExcludedAccounts = append(result.ExcludedAccounts, excludedDailyAccount{
+				AccountID: account.ID, AccountName: account.Name, Reason: "empty_transaction_account_without_period_valuations",
+			})
+			continue
 		}
 		if row.ValueStatus != "complete" || row.BaseCurrency != scope.BaseCurrency || row.AccountCurrency != account.Currency {
 			return nil, fmt.Errorf("daily account valuation is incomplete or has inconsistent currencies")
@@ -82,29 +136,58 @@ func (s *PortfolioService) GetDailyGainLoss(ctx context.Context) (*DailyGainLoss
 		if err := values.add(row.TotalValue, row.TotalValueBase, row.AccountCurrency, "account totalValue"); err != nil {
 			return nil, err
 		}
+		covered = append(covered, account)
+		coveredIDs = append(coveredIDs, account.ID)
+		result.Accounts = append(result.Accounts, dailyAccount{
+			AccountID: account.ID, AccountName: account.Name, AccountCurrency: account.Currency, BaseCurrency: scope.BaseCurrency,
+			FxRateToBase: row.FxRateToBase, TotalValue: row.TotalValue, TotalValueBase: row.TotalValueBase,
+		})
+	}
 
+	if len(result.ExcludedAccounts) > 0 {
+		// Compute the portfolio performance over exactly the same accounts as the closing value.
+		// A partial valuation scope must never be advertised as the full eligible portfolio.
+		scope.Scope = coveredDailyScope
+		scope.AccountCount = len(coveredIDs)
+		result.reportScope = scope.reportScope
+		result.ValuationCoverage = "partial"
+	}
+	if len(coveredIDs) == 0 {
+		result.ValuationCoverage = "unavailable"
+	}
+	performance, err := s.dailyPerformance(ctx, scope, coveredIDs, period)
+	if err != nil {
+		return nil, fmt.Errorf("get daily portfolio performance: %w", err)
+	}
+	result.Performance = performance
+	result.TotalDayGainLossPct = performance.PeriodReturn
+	if performance.PeriodGain != nil {
+		result.TotalDayGainLoss = &portfolio.DualMoney{Base: *performance.PeriodGain, Local: *performance.PeriodGain}
+	}
+	for i, account := range covered {
 		accountPerf := performance
-		if len(scope.ids) != 1 {
+		if len(coveredIDs) != 1 {
 			accountPerf, err = s.dailyPerformance(ctx, scope, []string{account.ID}, period)
 			if err != nil {
 				return nil, fmt.Errorf("get daily performance for account: %w", err)
 			}
 		}
-		detail := dailyAccount{
-			AccountID: account.ID, AccountName: account.Name, AccountCurrency: account.Currency, BaseCurrency: scope.BaseCurrency,
-			FxRateToBase: row.FxRateToBase, TotalValue: row.TotalValue, TotalValueBase: row.TotalValueBase,
-			DayGainLossBase: accountPerf.PeriodGain, DayReturn: accountPerf.PeriodReturn, DayReturnMethod: accountPerf.ReturnMethod,
-			PerformanceStatus: accountPerf.Status, Warnings: accountPerf.Warnings,
-		}
+		detail := &result.Accounts[i]
+		detail.DayGainLossBase, detail.DayReturn, detail.DayReturnMethod = accountPerf.PeriodGain, accountPerf.PeriodReturn, accountPerf.ReturnMethod
+		detail.PerformanceStatus, detail.Warnings = accountPerf.Status, accountPerf.Warnings
 		if accountPerf.PeriodGain != nil && account.Currency == scope.BaseCurrency {
 			detail.DayGainLossAmount = &accountPerf.PeriodGain.Amount
 		}
-		result.Accounts = append(result.Accounts, detail)
 	}
 	if len(result.Accounts) > 0 {
 		result.AsOfDate, result.AsOfStatus = &period.End, "dateOnly"
 	}
-	result.TotalValue = values.money(scope.BaseCurrency)
+	// An entirely excluded scope has no observed closing value, not a fabricated zero. Preserve
+	// the existing zero for a genuinely empty eligible account set, where nothing was excluded.
+	if len(result.Accounts) > 0 || result.EligibleAccountCount == 0 {
+		value := values.money(scope.BaseCurrency)
+		result.TotalValue = &value
+	}
 	return result, nil
 }
 
